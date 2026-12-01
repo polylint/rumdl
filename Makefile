@@ -1,4 +1,4 @@
-.PHONY: build test clean fmt check doc doc-check dev-install setup-mise dev-setup dev-verify build-static-linux-x64 build-static-linux-arm64 build-static-all docker-binaries docker-binaries-release docker-binfmt docker-builder docker-build docker-verify docker-push schema check-schema sync-code-block-tools check-code-block-tools test-code-block-tools check-versions benchmark benchmark-run benchmark-chart bench-codspeed bench-codspeed-build bench-codspeed-run lint-actions lint-actions-all fuzz fuzz-long fuzz-reflow fuzz-sentence-layout fuzz-seed-corpus reflow-sweep check-links docs-check docs-sanitize docs-sanitize-test docs-sitemap docs-sitemap-test docs-benchmark-test docs-playground docs-smoke docs-descriptions docs-discoverability docs-analytics docs-search-test docs-site sync-rule-docs check-rule-docs test-release-scripts release-patch release-minor release-major test-idempotency test-doc test-doc-completeness fuzz-all check-fuzz audit msrv-check smoke-wasi parity
+.PHONY: build test clean fmt check doc doc-check dev-install setup-mise dev-setup dev-verify build-static-linux-x64 build-static-linux-arm64 build-static-all docker-binaries docker-binaries-release docker-binfmt docker-builder docker-build docker-verify docker-push schema check-schema sync-code-block-tools check-code-block-tools test-code-block-tools check-versions benchmark benchmark-run benchmark-chart bench-codspeed bench-codspeed-build bench-codspeed-run lint-actions lint-actions-all fuzz fuzz-long fuzz-reflow fuzz-sentence-layout fuzz-seed-corpus reflow-sweep check-links docs-check docs-sanitize docs-sanitize-test docs-sitemap docs-sitemap-test docs-benchmark-test docs-playground docs-smoke docs-descriptions docs-discoverability docs-analytics docs-search-test docs-site sync-rule-docs check-rule-docs test-release-scripts test-dependency-scripts release-patch release-minor release-major test-idempotency test-doc test-doc-completeness fuzz-all check-fuzz audit msrv-check smoke-wasi parity
 
 # Development environment setup
 setup-mise:
@@ -515,6 +515,9 @@ test-release-scripts:
 	python3 scripts/release_assets_test.py
 	python3 scripts/artifact_sizes_test.py
 
+test-dependency-scripts:
+	python3 scripts/deps_branch_test.py
+
 doc:
 	cargo doc --no-deps
 
@@ -542,9 +545,18 @@ benchmark-chart:
 
 LYCHEE := $(shell command -v lychee 2>/dev/null || echo "mise exec -- lychee")
 
+.PHONY: setup-link-check check-links-external test-link-check
+setup-link-check:
+	./scripts/mise-install.sh rust python cargo:lychee
+
 check-links:
-	@echo "Checking links in markdown files..."
-	$(LYCHEE) --no-progress --config .lychee.toml --remap 'https://rumdl.dev/(.+?)/?(?:#.*)?$$ file://$(CURDIR)/docs/$$1.md' --remap 'https://raw.githubusercontent.com/rvben/rumdl/main/(.+) file://$(CURDIR)/$$1' 'README.md' 'docs/**/*.md'
+	python3 scripts/check_links.py push $(LYCHEE)
+
+check-links-external:
+	python3 scripts/check_links.py external $(LYCHEE)
+
+test-link-check:
+	python3 scripts/test_check_links.py
 
 # Documentation validation. The integration tests build as a single `lib`
 # harness, so the module is selected by name filter rather than by --test.

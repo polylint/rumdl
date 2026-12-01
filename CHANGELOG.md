@@ -7,8 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10](https://github.com/rvben/rumdl/compare/v0.3.9...v0.3.10) - 2026-11-29
+
+### Fixed
+
+- **rules**: handle MkDocs list indentation, figure IDs and pipe prose ([3000b21](https://github.com/rvben/rumdl/commit/3000b217f5a686e128a958b13abbdaad1b79ced7))
+- **config**: accept hyphenated Azure and link modes and the MD025 title pattern alias ([345d526](https://github.com/rvben/rumdl/commit/345d526e24b53bb865d80c120aa8422e6b3ad2ff))
+
+## [0.3.9](https://github.com/rvben/rumdl/compare/v0.3.8...v0.3.9) - 2026-11-28
+
+### Fixed
+
+- **MD010**: preserve recipe tabs across fence language aliases ([7214829](https://github.com/rvben/rumdl/commit/7214829b591cacd3cfe967e03869fad4f464b2f4))
+- **MD001**: preserve ExDoc admonitions and tabs when enabled ([4442a15](https://github.com/rvben/rumdl/commit/4442a15efad5e969b47d6bb8abe7c3db3dc2cc26))
+- **config**: preserve unset enable in configuration output ([03f7391](https://github.com/rvben/rumdl/commit/03f7391191427ae77d2c3bcd9beef73a65757e91))
+
+## [0.3.8](https://github.com/rvben/rumdl/compare/v0.3.7...v0.3.8) - 2026-11-27
+
+### Added
+
+- **MD009**: add opt-in backslash hard line breaks with `hard-break-style = "backslash"` ([8feb205](https://github.com/rvben/rumdl/commit/8feb2054f26f3130101da43c44e6304523c09938))
+
+### Fixed
+
+- **MD041**: honor configured front matter titles ([4a05b06](https://github.com/rvben/rumdl/commit/4a05b06c78c22719731b989ff6495d414dbcebb0))
+- **MD003**: list the `setext` alias in the configuration schema ([3c258b4](https://github.com/rvben/rumdl/commit/3c258b4dfdc4aa16a509a9ccc60dc88eba26072e))
+
+## [0.3.7](https://github.com/rvben/rumdl/compare/v0.3.6...v0.3.7) - 2026-11-26
+
+### Fixed
+
+- **format**: preserve Markdown containers and add opt-in checks ([3b9de26](https://github.com/rvben/rumdl/commit/3b9de26eda11acd7dc2a01913d68ff7408898ec2))
+- **MD052**: validate reference labels and definitions ([0ce09f7](https://github.com/rvben/rumdl/commit/0ce09f718dd8b27847f9e54405ecb13c9856a73b))
+- **MD007**: track separate lists after ordered items ([ec1c96d](https://github.com/rvben/rumdl/commit/ec1c96dd591ee66b4cf80bdb98cfb2f3192e9724))
+- **md044**: accept every configured casing of a proper name ([b44da24](https://github.com/rvben/rumdl/commit/b44da2411de74e94c00b95407313fee9e3ee7102))
+
+## [0.3.6](https://github.com/rvben/rumdl/compare/v0.3.5...v0.3.6) - 2026-11-24
+
+### Added
+
+- **MD034**: add opt-in CJK punctuation handling ([df36147](https://github.com/rvben/rumdl/commit/df361471876d8b68caae20caba57e1a7c376fb31))
+- **MD057**: check inline links inside HTML comments behind html-comments ([074bb03](https://github.com/rvben/rumdl/commit/074bb03cedbe7e37554bee3a4edc66813b198db5))
+
+### Fixed
+
+- Respect blank and exclusion-only `include` patterns when updating the language server workspace index.
+- **MD034**: preserve protected URLs with CJK punctuation ([4559341](https://github.com/rvben/rumdl/commit/4559341cb516455e89226fc069fefbddd78188e4))
+- **MD061**: pick the longest term with valid boundaries ([b6c662e](https://github.com/rvben/rumdl/commit/b6c662e2565c54e00222501c548360d83c422a5d))
+- **MD061**: report a term that extends an earlier listed term ([ee42482](https://github.com/rvben/rumdl/commit/ee424821eb1b508e0d197fc5bab0656908908a39))
+- **schema**: type MD072 custom key order ([9127bf1](https://github.com/rvben/rumdl/commit/9127bf11bcdb842355688b2433ef6517011bd268))
+- **schema**: support both kebab case and snake case for MD072 options ([8713325](https://github.com/rvben/rumdl/commit/8713325c5528980342b20d517fe2a6b08b6002f6))
+- **tables**: read a delimiter row inside a code span as code ([0c0a233](https://github.com/rvben/rumdl/commit/0c0a2339ce88d47f3bfece089104d5fe76126c5f))
+- **MD077**: keep the fix from turning paragraph text into a block ([d97c8e0](https://github.com/rvben/rumdl/commit/d97c8e0ae6df00dfede4e2dd73bcfab3d15ea1c6))
+- **tables**: detect a table whose header row opens with a code span ([6c441a5](https://github.com/rvben/rumdl/commit/6c441a525d2546e4fd4ac301b8556800915845b1))
+- **tables**: keep the list context across a lazy continuation line ([61c894e](https://github.com/rvben/rumdl/commit/61c894ed358b3790cf4d36261569a4177702e938))
+- **MD077**: align a continuation line that opens with a code span ([94766cc](https://github.com/rvben/rumdl/commit/94766cc81eeedd350335314a8eec459ca962d880))
+- **deps**: refresh Rust dependencies for v0.3.6 ([c75c611](https://github.com/rvben/rumdl/commit/c75c611b41e2661971114b123c90b8959539e47b))
+
+### Performance
+
+- **lsp**: convert the ranges of a quick fix in one pass ([5fbdd19](https://github.com/rvben/rumdl/commit/5fbdd190b77aa57767b74dbbf1ef87ec1000a8ce))
+- **tables**: scan a lazy line without walking every open list level ([cbeb9c0](https://github.com/rvben/rumdl/commit/cbeb9c06d31e58b579cbf84eaefa10c2ec620177))
+
+### Security
+
+- Update `url` to 2.5.9 to address [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592).
+
+## [0.3.5](https://github.com/rvben/rumdl/compare/v0.3.4...v0.3.5) - 2026-11-18
+
 ### Changed
 
+- The MSRV policy is now a rolling window: rumdl supports at least the three
+  most recent stable Rust releases, and raising the MSRV within that window may
+  happen in any release, announced in the changelog. Previously an MSRV raise
+  required a minor release. Prebuilt binaries, PyPI wheels and npm packages are
+  unaffected.
 - Raise the minimum supported Rust version to 1.98 and move the MDX
   JavaScript parser to Oxc 0.159, so projects that embed rumdl alongside
   current Oxc link one copy of the parser. All dependencies, including the
@@ -19,6 +92,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MD076 preserves loose-list spacing when blank-separated blocks inside an item
   or required structural separators keep the list loose, preventing repeated
   formatting changes when used with Prettier (#989).
+
+- **MD013**: leave lines exempted from other rules out of reflow (#1007) ([f0d9004](https://github.com/rvben/rumdl/commit/f0d9004954276eec1905009d62c40df191519464))
+- **docs**: readable prose measure and literal CLI flags on the docs site ([853837f](https://github.com/rvben/rumdl/commit/853837f5b98cb2dc0b92504c5c3a9f64c7e913f5))
+- **build**: make the CLI allocators optional for library consumers (#1004) ([0f735c2](https://github.com/rvben/rumdl/commit/0f735c2b59e06c045750a1dc2ddbf5a0c279c80a))
+- **ci**: refer dependency updates to the current MSRV policy ([9b554e4](https://github.com/rvben/rumdl/commit/9b554e4770e6ea932ca97015e4934e32f423065b))
+- **ci**: make dependency refresh complete and reviewable ([a05042c](https://github.com/rvben/rumdl/commit/a05042cfa2901552a90b25321dc73200279bedd5))
+- harden frontmatter handling and reference checks ([3ac13d5](https://github.com/rvben/rumdl/commit/3ac13d5a393d558ada6ab142a11123fec4605bea))
+- **yaml**: preserve scalar compatibility when parsing YAML ([fb181e6](https://github.com/rvben/rumdl/commit/fb181e6cb830ca4bd13d46c8bc7fe1327d987e12))
+- **MD013**: make frontmatter configuration consistent ([73aa9d9](https://github.com/rvben/rumdl/commit/73aa9d9603e0370877fcd55e4a7f4586a6327d36))
+
+### Added
+
+- **MD029**: add the explicit `zero` list style ([b16df44](https://github.com/rvben/rumdl/commit/b16df442a7b00f765d1b30b928b2631e70a58e83))
+- **schema**: describe rule options from the config structs (#1000) ([2237c7a](https://github.com/rvben/rumdl/commit/2237c7adf193dcc55cad76cf985d7fd3a50d574a))
 
 ## [0.3.4](https://github.com/rvben/rumdl/compare/v0.3.3...v0.3.4) - 2026-11-12
 

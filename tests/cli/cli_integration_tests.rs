@@ -1775,16 +1775,8 @@ exclude = ["docs/temp"]
     );
     // Should not mention .rumdl.toml
     assert!(!stdout.contains(".rumdl.toml"), "Output should not mention .rumdl.toml");
-    // Should contain a known default (e.g., enable = [])
-    assert!(
-        stdout.contains("enable = ["),
-        "Output should contain default enable = []"
-    );
-    // Should NOT contain the custom value from .rumdl.toml
-    assert!(
-        !stdout.contains("enable = [\"MD013\"]"),
-        "Output should not contain custom config values from .rumdl.toml"
-    );
+    assert!(stdout.lines().any(|line| line.starts_with("disable = []")));
+    assert!(!stdout.lines().any(|line| line.starts_with("enable =")));
     // Output is NOT valid TOML (annotated), so do not parse as TOML
 }
 
@@ -1828,29 +1820,9 @@ exclude = ["docs/temp"]
     );
     // Should not mention .rumdl.toml
     assert!(!stdout.contains(".rumdl.toml"), "Output should not mention .rumdl.toml");
-    // Should contain a known default (e.g., enable = [])
-    assert!(
-        stdout.contains("enable = ["),
-        "Output should contain default enable = []"
-    );
-    // Should NOT contain the custom value from .rumdl.toml
-    assert!(
-        !stdout.contains("enable = [\"MD013\"]"),
-        "Output should not contain custom config values from .rumdl.toml"
-    );
-    // Output should be valid TOML (parse all [section] blocks)
-    let mut current = String::new();
-    for line in stdout.lines() {
-        if line.starts_with('[') && !current.is_empty() {
-            toml::from_str::<Value>(&current).expect("Section is not valid TOML");
-            current.clear();
-        }
-        current.push_str(line);
-        current.push('\n');
-    }
-    if !current.trim().is_empty() {
-        toml::from_str::<Value>(&current).expect("Section is not valid TOML");
-    }
+    let config: Value = toml::from_str(&stdout).expect("defaults must be valid TOML");
+    assert!(config["global"]["disable"].as_array().is_some_and(Vec::is_empty));
+    assert!(config["global"].get("enable").is_none());
 }
 
 #[test]
@@ -2959,6 +2931,106 @@ mod md041_opt_in_fix_reporting {
         assert!(
             !stdout.contains("[fixed]") && !stdout.contains("Fixed: "),
             "nothing was fixed, so nothing should be reported as fixed, got: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn md041_configured_front_matter_key_controls_check_and_fmt() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("page.md");
+    for (metadata, supplies_title) in [
+        ("---\npage-title: Metadata title\n---", true),
+        ("+++\npage-title = \"Metadata title\"\n+++", true),
+        ("{\n\"page-title\": \"Metadata title\"\n}", true),
+        ("---\ntitle: Metadata title\nsummary: page-title\n---", false),
+        ("---\npage-title-extra: Metadata title\n---", false),
+    ] {
+        let source = format!("{metadata}\n\n## Body heading\n");
+        std::fs::write(&file, &source).unwrap();
+        let run = |command| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .args([
+                    command,
+                    "--isolated",
+                    "--no-cache",
+                    "--enable",
+                    "MD041",
+                    "--config",
+                    "MD041.front-matter-title = 'page-title'",
+                    "--config",
+                    "MD041.fix = true",
+                ])
+                .arg(&file)
+                .output()
+                .unwrap()
+        };
+
+        let check = run("check");
+        assert_eq!(
+            check.status.code(),
+            Some(i32::from(!supplies_title)),
+            "{metadata}: {check:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&check.stdout).contains("[MD041]"),
+            !supplies_title
+        );
+
+        let fmt = run("fmt");
+        assert!(fmt.status.success(), "{metadata}: {fmt:?}");
+        let formatted = std::fs::read_to_string(&file).unwrap();
+        if supplies_title {
+            assert_eq!(formatted, source);
+        } else {
+            assert!(formatted.starts_with(metadata), "{formatted}");
+            assert!(formatted.lines().any(|line| line == "# Body heading"), "{formatted}");
+        }
+        assert!(run("check").status.success(), "{formatted}");
+    }
+}
+
+#[test]
+fn md041_configured_front_matter_regex_precedence() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for (selector, pattern, metadata, supplies_title) in [
+        ("^page-title:", None, "page-title: Metadata title", true),
+        ("title|heading", None, "summary: heading", true),
+        ("page-title", Some("^alternate:"), "alternate: Metadata title", true),
+        ("page-title", Some("^alternate:"), "page-title: Metadata title", false),
+        ("page-title", Some("["), "page-title: Metadata title", true),
+        ("[", None, "title: Metadata title", true),
+        ("", Some("^page-title:"), "page-title: Metadata title", false),
+        ("page-title", Some(""), "summary: Metadata title", true),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
+        command.args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD041",
+            "--config",
+            &format!("MD041.front-matter-title = '{selector}'"),
+        ]);
+        if let Some(pattern) = pattern {
+            command.args(["--config", &format!("MD041.front-matter-title-pattern = '{pattern}'")]);
+        }
+        let mut process = command
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(process.stdin.take().unwrap(), "---\n{metadata}\n---\n\nBody text.\n").unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!supplies_title)),
+            "{selector:?}, {pattern:?}, {metadata}: {output:?}"
         );
     }
 }
@@ -4090,4 +4162,242 @@ fn test_default_discovery_does_not_include_rs_files() {
         stdout.contains("1 file"),
         "Should process only 1 file, stdout: {stdout}"
     );
+}
+
+#[test]
+fn md001_preserves_exdoc_rendering_roles_when_enabled() {
+    let cases = [
+        (
+            "# Guide\n\n> #### Note {: .error}\n",
+            "# Guide\n\n> #### Note {: .error}\n",
+        ),
+        (
+            "# Guide\n\n> > ### Note\n> > {: .tip}\n",
+            "# Guide\n\n> > ### Note\n> > {: .tip}\n",
+        ),
+        (
+            "# Guide\n\n> #### Other {: .unknown}\n",
+            "# Guide\n\n> ## Other {: .unknown}\n",
+        ),
+        (
+            "# Guide\n\n> Before.\n>\n> #### Late {: .error}\n",
+            "# Guide\n\n> Before.\n>\n> ## Late {: .error}\n",
+        ),
+        (
+            "# Guide\n\n<!-- tabs-open -->\n\n### One\n\n#### Detail\n\n### Two\n\n<!-- tabs-close -->\n",
+            "# Guide\n\n<!-- tabs-open -->\n\n### One\n\n#### Detail\n\n### Two\n\n<!-- tabs-close -->\n",
+        ),
+        (
+            "# Guide\n\n<!-- tabs-open -->\n\n### Ordinary\n",
+            "# Guide\n\n<!-- tabs-open -->\n\n## Ordinary\n",
+        ),
+        (
+            "# Guide\n\n```html\n<!-- tabs-open -->\n```\n\n### Ordinary\n\n<!-- tabs-close -->\n",
+            "# Guide\n\n```html\n<!-- tabs-open -->\n```\n\n## Ordinary\n\n<!-- tabs-close -->\n",
+        ),
+        (
+            "# Guide\n\n> #### Title\n>\n> {: .error}\n",
+            "# Guide\n\n> #### Title\n>\n> {: .error}\n",
+        ),
+        (
+            "# Guide\n\n> #### Title {: class='custom error'}\n",
+            "# Guide\n\n> #### Title {: class='custom error'}\n",
+        ),
+        (
+            "# Guide\n\n> #### Title {: title='some .error text'}\n",
+            "# Guide\n\n> ## Title {: title='some .error text'}\n",
+        ),
+        (
+            "# Guide\n\n> #### Note {: .error}\n\n#### After\n",
+            "# Guide\n\n> #### Note {: .error}\n\n## After\n",
+        ),
+        (
+            "# Guide\n\n<!-- tabs-open -->\n\n### One\n\n<!-- tabs-close -->\n\n#### After\n",
+            "# Guide\n\n<!-- tabs-open -->\n\n### One\n\n<!-- tabs-close -->\n\n## After\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        for input in [source, expected] {
+            cargo_bin_cmd!("rumdl")
+                .args([
+                    "fmt",
+                    "--isolated",
+                    "--enable",
+                    "MD001",
+                    "--config",
+                    "MD001.exdoc-headings=true",
+                    "-",
+                ])
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(expected);
+        }
+    }
+    cargo_bin_cmd!("rumdl")
+        .args(["fmt", "--isolated", "--enable", "MD001", "-"])
+        .write_stdin(cases[0].0)
+        .assert()
+        .success()
+        .stdout("# Guide\n\n> ## Note {: .error}\n");
+}
+
+#[test]
+fn md001_reports_skips_without_converting_ordinary_headings_to_exdoc_widgets() {
+    for source in [
+        "## Context\n\n> ##### Ordinary {: .error}\n",
+        "## Context\n\n<!-- tabs-open -->\n\n##### Deep\n\n<!-- tabs-close -->\n",
+    ] {
+        cargo_bin_cmd!("rumdl")
+            .args([
+                "check",
+                "--isolated",
+                "--enable",
+                "MD001",
+                "--config",
+                "MD001.exdoc-headings=true",
+                "--fix",
+                "-",
+            ])
+            .write_stdin(source)
+            .assert()
+            .code(1)
+            .stdout(source)
+            .stderr(predicate::str::contains("Expected heading level 3"));
+    }
+}
+
+#[test]
+fn azure_devops_hyphen_alias_selects_the_configured_flavor() {
+    let dir = tempdir().unwrap();
+    create_config(dir.path(), "[global]\nflavor = \"azure-devops\"\n");
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["config", "get", "global.flavor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"azure_devops\" [from project config]"));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "--flavor", "azure-devops", "-"])
+        .write_stdin("# Title\n")
+        .assert()
+        .success();
+}
+
+#[test]
+fn md057_hyphen_aliases_resolve_absolute_links() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("mkdocs.yml"), "site_name: Test\n").unwrap();
+    fs::write(dir.path().join("docs/test.md"), "[broken](/missing.md)\n").unwrap();
+    for (value, diagnostic) in [
+        ("relative-to-docs", "does not exist"),
+        ("relative-to-roots", "was not found under the project root"),
+    ] {
+        create_config(
+            dir.path(),
+            &format!("[global]\nenable = [\"MD057\"]\n[MD057]\nabsolute-links = \"{value}\"\n"),
+        );
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args(["check", "--no-cache", "--deny-config-warnings", "docs/test.md"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains(diagnostic))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn md025_front_matter_title_pattern_alias_applies_the_regex() {
+    let dir = tempdir().unwrap();
+    create_config(
+        dir.path(),
+        "[global]\nenable = [\"MD025\"]\n[MD025]\nfront-matter-title-pattern = '^heading:'\n",
+    );
+    for (field, status) in [("heading", 1), ("title", 0)] {
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args(["check", "--no-cache", "--deny-config-warnings", "-"])
+            .write_stdin(format!("---\n{field}: Example\n---\n\n# Body\n"))
+            .assert()
+            .code(status)
+            .stderr(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn md051_indexes_pymdown_html_ids_for_both_fragment_paths() {
+    let dir = tempdir().unwrap();
+    let target = "# Target\n\n[local](#Chart)\n\n/// html | figure.plot#Chart.wide\nPlot.\n///\n\n```md\n/// html | div#example\n///\n```\n";
+    fs::write(dir.path().join("target.md"), target).unwrap();
+    fs::write(
+        dir.path().join("index.md"),
+        "# Index\n\n[chart](target.md#Chart)\n\n[missing](target.md#example)\n",
+    )
+    .unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD051",
+            "--flavor",
+            "mkdocs",
+            "index.md",
+            "target.md",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD051]").count(1))
+        .stdout(predicate::str::contains("fragment 'example'"));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "--enable", "MD051", "target.md"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("#Chart"));
+}
+
+#[test]
+fn md051_pymdown_list_figures_use_python_markdown_indentation() {
+    let dir = tempdir().unwrap();
+    let mut target = String::new();
+    let mut index = String::new();
+    for (container, opener, margin) in [("plain", "", ""), ("quote", "", "> "), ("note", "!!! note\n", "    ")] {
+        for indent in [4, 6, 7, 8] {
+            let pad = " ".repeat(indent);
+            let id = format!("{container}-{indent}");
+            target.push_str(&format!(
+                "[local](#{id})\n\n{opener}{margin}- item\n{margin}\n{margin}{pad}/// html | figure#{id}\n{margin}{pad}Plot.\n{margin}{pad}///\n\n"
+            ));
+            index.push_str(&format!("[figure](target.md#{id})\n\n"));
+        }
+    }
+    fs::write(dir.path().join("target.md"), target).unwrap();
+    fs::write(dir.path().join("index.md"), index).unwrap();
+    let result = cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD051",
+            "--flavor",
+            "mkdocs",
+            "index.md",
+            "target.md",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD051]").count(6));
+    let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    for id in ["plain-8", "quote-8", "note-8"] {
+        assert!(output.contains(&format!("Link anchor '#{id}'")), "{output}");
+        assert!(output.contains(&format!("Link fragment '{id}'")), "{output}");
+    }
 }

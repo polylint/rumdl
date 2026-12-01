@@ -110,6 +110,8 @@ pub struct LineInfo {
     pub is_kramdown_block_ial: bool,
     /// Whether this line is inside a JSX component block (MDX only, e.g. `<Tabs>...</Tabs>`)
     pub in_jsx_block: bool,
+    /// Whether a line holds JSX flow tags or a flow expression.
+    pub(crate) is_mdx_flow: bool,
     /// Whether this line is inside a footnote definition body (continuation lines)
     pub in_footnote_definition: bool,
     /// Whether this line is inside a MyST directive block (colon or backtick fence with `{name}`)
@@ -235,6 +237,8 @@ pub struct ListItemInfo {
 /// measured against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommonMarkItem {
+    /// Number of enclosing list items in the CommonMark container stack.
+    pub nesting_depth: usize,
     /// The column the marker starts on.
     pub marker_column: usize,
     /// The column a continuation of the item's content has to reach: the start

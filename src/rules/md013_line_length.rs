@@ -164,7 +164,7 @@ fn continuation_indent_to_strip(
     indent: usize,
     content_col: usize,
 ) -> usize {
-    if ctx.is_in_code_span_byte_with_or_without_math(ctx.lines[idx].byte_offset) {
+    if ctx.line_starts_inside_code_span_with_or_without_math(&ctx.lines[idx]) {
         indent.min(content_col)
     } else {
         indent
@@ -236,7 +236,7 @@ fn blockquote_continuation_line(
     content_col: usize,
 ) -> String {
     let mut text = trim_preserving_hard_break(&bq.content);
-    if ctx.is_in_code_span_byte_with_or_without_math(ctx.lines[idx].byte_offset) {
+    if ctx.line_starts_inside_code_span_with_or_without_math(&ctx.lines[idx]) {
         let indent = &bq.prefix[blockquote_content_start(&bq.prefix)..];
         text.insert_str(0, &indent[content_col.min(indent.len())..]);
     }
@@ -1095,13 +1095,18 @@ impl Rule for MD013LineLength {
                 // by the lines its byte range covers: when one of them is disabled
                 // the fix is withheld and the warning stays, which keeps an
                 // over-long enabled line reported. The range is end-exclusive, so
-                // the line starting where it ends is not one of them.
+                // the line starting where it ends is not one of them. A line
+                // that a line-scoped directive exempts from another rule counts
+                // too: rewrapping would move its text off the line the
+                // directive covers and the other rule would report it again.
                 let fix_rewrites_disabled_line = pw.fix.as_ref().is_some_and(|fix| {
                     let first_line = ctx.line_number_at_offset(fix.range.start);
                     let last_byte = fix.range.end.saturating_sub(1).max(fix.range.start);
                     let last_line = ctx.line_number_at_offset(last_byte);
-                    (first_line..=last_line)
-                        .any(|line_number| ctx.inline_config().is_rule_disabled(self.name(), line_number))
+                    (first_line..=last_line).any(|line_number| {
+                        ctx.inline_config().is_rule_disabled(self.name(), line_number)
+                            || ctx.inline_config().has_line_scoped_disable(line_number)
+                    })
                 });
                 if fix_rewrites_disabled_line {
                     pw.fix = None;
@@ -2488,7 +2493,7 @@ impl MD013LineLength {
                     // keeps the indentation past the footnote's own, which leaves
                     // the footnote as written; a lazy line has none taken off. A
                     // hard break at the end stays, so the paragraph keeps it.
-                    let text = if !ctx.is_in_code_span_byte_with_or_without_math(ctx.lines[i].byte_offset) {
+                    let text = if !ctx.line_starts_inside_code_span_with_or_without_math(&ctx.lines[i]) {
                         trim_preserving_hard_break(next.trim_start())
                     } else if indent >= FN_INDENT {
                         trim_preserving_hard_break(&strip_fn_indent(next))
@@ -3136,6 +3141,10 @@ impl MD013LineLength {
                         // item's indentation consumes, so an item holding a line
                         // indented with a tab is left as written.
                         leave_as_written |= line_info.content(ctx.content)[..indent].contains('\t');
+                        // A list rewrite can move only the part of a JSX element
+                        // above a nested item. Keep the enclosing segment as written
+                        // so neither its tags nor their children change ownership.
+                        leave_as_written |= line_info.is_mdx_flow;
                         let trimmed = line_info.content(ctx.content).trim();
 
                         // Check for MkDocs admonition lines inside list items BEFORE
