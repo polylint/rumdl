@@ -11,9 +11,11 @@ pub enum AbsoluteLinksOption {
     /// Warn about absolute links (they can't be validated as local paths)
     Warn,
     /// Resolve absolute links relative to MkDocs docs_dir and validate
+    #[serde(alias = "relative-to-docs")]
     RelativeToDocs,
     /// Resolve absolute links relative to one or more explicit root directories.
     /// First match wins; reports broken only when all roots miss.
+    #[serde(alias = "relative-to-roots")]
     RelativeToRoots,
 }
 
@@ -26,9 +28,10 @@ pub struct MD057Config {
     /// How to handle absolute links (paths starting with /)
     /// - "ignore" (default): Skip validation for absolute links
     /// - "warn": Report a warning for absolute links
-    /// - "relative_to_docs": Resolve relative to MkDocs docs_dir and validate
-    /// - "relative_to_roots": Resolve relative to one or more configured root directories
+    /// - "relative-to-docs" or "relative_to_docs": Resolve relative to MkDocs docs_dir and validate
+    /// - "relative-to-roots" or "relative_to_roots": Resolve relative to one or more configured root directories
     #[serde(alias = "absolute_links")]
+    #[schemars(with = "String")]
     pub absolute_links: AbsoluteLinksOption,
 
     /// Warn when relative links contain unnecessary path traversal.
@@ -111,6 +114,23 @@ pub struct MD057Config {
     /// ```
     pub check_frontmatter: bool,
 
+    /// Also check inline links written inside HTML comments.
+    ///
+    /// Off by default: a comment is not rendered, so a link in one is not a
+    /// link the reader can follow. Enable it for projects that keep links in
+    /// comments to bring back later or to hand to another tool, and want them
+    /// kept valid. Only inline links are read (`[text](path)`); images,
+    /// autolinks, reference links and linter directive comments are not.
+    /// Nothing inside a comment is ever rewritten.
+    ///
+    /// Example:
+    /// ```toml
+    /// [MD057]
+    /// html-comments = true
+    /// ```
+    #[serde(alias = "html_comments")]
+    pub html_comments: bool,
+
     /// Top-level frontmatter keys whose values are not checked. Matched
     /// case-insensitively. A parent key excludes its whole subtree. Applies
     /// only when `check-frontmatter` is enabled.
@@ -119,4 +139,19 @@ pub struct MD057Config {
 
 impl RuleConfig for MD057Config {
     const RULE_NAME: &'static str = "MD057";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_comments_is_off_by_default_and_reads_both_spellings() {
+        assert!(!MD057Config::default().html_comments);
+        let kebab: MD057Config = toml::from_str("html-comments = true").unwrap();
+        let snake: MD057Config = toml::from_str("html_comments = true").unwrap();
+        assert!(kebab.html_comments && snake.html_comments);
+        let unrelated: MD057Config = toml::from_str("check-frontmatter = true").unwrap();
+        assert!(!unrelated.html_comments);
+    }
 }

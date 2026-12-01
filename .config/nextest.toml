@@ -93,7 +93,7 @@ retries = 0
 [profile.prek]
 
 # Only run unit tests in lib, skip all integration tests and binaries
-default-filter = 'package(rumdl) and kind(lib) and not test(/slow|stress|large|integration|comprehensive|cli|config|advanced|commonmark|consistency|performance|benchmark|parity|error_propagation|deeply_nested|memory/)'
+default-filter = 'package(polylint-rumdl) and kind(lib) and not test(/slow|stress|large|integration|comprehensive|cli|config|advanced|commonmark|consistency|performance|benchmark|parity|error_propagation|deeply_nested|memory/)'
 
 # Maximum parallelism for speed
 test-threads = "num-cpus"

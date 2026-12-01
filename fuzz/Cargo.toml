@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [package.metadata.cargo-machete]
-ignored = ["rumdl"] # Imported as rumdl_lib (lib rename in parent Cargo.toml)
+ignored = ["rumdl_lib"] # Imported as rumdl_lib; the package is polylint-rumdl
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
@@ -18,9 +18,10 @@ toml = "1.2"
 # parent crate's.
 markdown = "1.0.0"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
-comrak = { version = "0.59.0", default-features = false }
+comrak = { version = "1.2.0", default-features = false }
 
-[dependencies.rumdl]
+[dependencies.rumdl_lib]
+package = "polylint-rumdl"
 path = ".."
 default-features = false
 features = ["parallel"]

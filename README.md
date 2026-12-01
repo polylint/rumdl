@@ -237,7 +237,7 @@ mise ls-remote rumdl
 mise install rumdl
 
 # Use a specific version for the project
-mise use rumdl@0.3.4
+mise use rumdl@0.3.10
 ```
 
 ### Using Nix (macOS/Linux)
@@ -469,7 +469,7 @@ Add the following to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.3.4
+    rev: v0.3.10
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
       - id: rumdl-fmt  # Pure format, exits 0 on violations
@@ -485,7 +485,7 @@ This mirrors the `ruff` + `ruff-format` split: the linter hook reports by defaul
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.3.4
+    rev: v0.3.10
     hooks:
       - id: rumdl
         args: [--fix]  # Auto-fix violations in place
@@ -502,7 +502,7 @@ However, for pre-commit workflows where you want to include all files, even when
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.3.4
+    rev: v0.3.10
     hooks:
       - id: rumdl
         args: [--no-exclude]  # Disable all exclude patterns
@@ -1258,7 +1258,20 @@ the `[from ...]` annotation is globally aligned for easy scanning.
 
 ### Defaults Only (`rumdl config --defaults`)
 
-The `rumdl config --defaults` command shows only the default configuration values, useful for understanding what the built-in defaults are.
+The `rumdl config --defaults` command shows built-in defaults. Use `rumdl config --defaults --output toml` for a configuration you can copy. This output omits `enable` so rumdl uses the default
+rule set. An explicit `enable = []` starts with an empty rule set. This excerpt shows some global and MD013 defaults.
+
+```toml
+[global]
+disable = []
+exclude = []
+include = []
+respect-gitignore = true
+
+[MD013]
+line-length = 80
+code-blocks = true
+```
 
 ### Non-Defaults Only (`rumdl config --no-defaults`)
 
@@ -1278,23 +1291,6 @@ style = "asterisk"                     [from project config]
 ```
 
 This helps you quickly identify what customizations you've made to the default configuration.
-
-The `--defaults` flag prints only the default configuration as TOML, suitable for copy-paste or reference:
-
-```toml
-[global]
-enable = []
-disable = []
-exclude = []
-include = []
-respect_gitignore = true
-force_exclude = false  # Set to true to exclude files even when explicitly specified
-
-[MD013]
-line_length = 80
-code_blocks = true
-...
-```
 
 ## Output Style
 

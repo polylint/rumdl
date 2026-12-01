@@ -210,6 +210,12 @@ fn is_tool_comment_body(body: &str, depth: usize) -> bool {
     TOOL_PREFIXES.iter().any(|tool| body.starts_with(tool)) || is_vale_body(body, depth) || is_lint_body(body, depth)
 }
 
+/// Whether the text after a comment opener (`<!--`) starts a linter
+/// configuration comment of any supported tool.
+pub(crate) fn is_directive_comment(after_open: &str) -> bool {
+    is_tool_comment_body(comment_body(after_open, 0), 0)
+}
+
 /// Whether `rest` ends a word: nothing, whitespace, or the comment's closer.
 fn at_word_end(rest: &str) -> bool {
     rest.is_empty() || rest.starts_with(is_comment_space) || rest.starts_with("-->")
@@ -653,6 +659,17 @@ impl InlineConfig {
     /// Check if a rule is disabled at a specific line
     pub fn is_rule_disabled(&self, rule_name: &str, line_number: usize) -> bool {
         self.disabling_layer(rule_name, line_number).is_some()
+    }
+
+    /// Whether a line-scoped directive (`disable-line`, `disable-next-line` or
+    /// `prettier-ignore`) applies to `line_number` for any rule.
+    ///
+    /// A line-scoped exemption belongs to that exact line, so a rewrite that
+    /// moves its text onto another line takes the text out of the exemption.
+    pub fn has_line_scoped_disable(&self, line_number: usize) -> bool {
+        self.line_disabled_rules
+            .get(&line_number)
+            .is_some_and(|rules| !rules.is_empty())
     }
 
     /// Which kind of directive keeps `rule_name` off at `line_number`, if any.
