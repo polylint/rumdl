@@ -59,6 +59,16 @@ impl MD007ULIndent {
         Self { config }
     }
 
+    /// The config a MkDocs file is checked with: Python-Markdown nests list content
+    /// only at 4-space steps, so the indent is at least 4 and the style is fixed.
+    fn mkdocs_config(mut config: MD007Config) -> MD007Config {
+        if config.indent.get() < 4 {
+            config.indent = crate::types::IndentSize::from_const(4);
+        }
+        config.style = md007_config::IndentStyle::Fixed;
+        config
+    }
+
     /// Convert character position to visual column (accounting for tabs)
     fn char_pos_to_visual_column(content: &str, char_pos: usize) -> usize {
         let mut visual_col = 0;
@@ -332,8 +342,18 @@ impl Rule for MD007ULIndent {
     }
 
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
+        // The flavor is the file's, so a MkDocs file gets the MkDocs requirements
+        // even when the rule was built under another global flavor.
+        if ctx.flavor == crate::config::MarkdownFlavor::MkDocs {
+            let mkdocs = Self::mkdocs_config(self.config.clone());
+            if mkdocs != self.config {
+                return Self::from_config_struct(mkdocs).check(ctx);
+            }
+        }
+
         let mut warnings = Vec::new();
         let mut list_stack: Vec<OpenItem> = Vec::new();
+        let mut in_jsx_list = false;
 
         // Line of each re-indented item -> (its warning, how far its content moves).
         let mut moves = HashMap::new();
@@ -563,6 +583,14 @@ impl Rule for MD007ULIndent {
                 let explicit_fixed =
                     self.config.style_explicit && self.config.style == md007_config::IndentStyle::Fixed;
                 let bullet_regular = Self::is_regular_item(line_info.content(ctx.content), list_item);
+                // A list inside a JSX element is its own list: the items before the
+                // element are not its parents, and the items of the element are not the
+                // parents of a list after it.
+                let jsx_root = ctx.jsx_list_root(line_idx + 1);
+                if jsx_root == Some(line_idx + 1) || (jsx_root.is_none() && in_jsx_list) {
+                    list_stack.retain(|item| item.bq_depth != bq_depth);
+                }
+                in_jsx_list = jsx_root.is_some();
                 // Content column of the nearest ordered item this bullet sits left of.
                 let mut popped_ordered_content_col = None;
                 if ctx.flavor != crate::config::MarkdownFlavor::MkDocs {
@@ -640,10 +668,22 @@ impl Rule for MD007ULIndent {
                     .iter()
                     .find(|item| item.bq_depth == bq_depth)
                     .is_some_and(|item| item.ordered);
-                let start_indent = if self.config.start_indented && !ordered_root {
-                    self.config.start_indent.get() as usize
-                } else {
-                    0
+                // A list inside a JSX element starts where its first item stands: the
+                // component's content column is its author's, not the margin's.
+                let jsx_start = ctx.jsx_list_root(line_idx + 1).and_then(|root| {
+                    let root_item = ctx.list_item_on_line(root)?;
+                    Some(
+                        Self::char_pos_to_visual_column(
+                            ctx.lines.get(root - 1)?.content(ctx.content),
+                            root_item.marker_column(),
+                        )
+                        .saturating_sub(ctx.jsx_list_quote_prefix_width(root)),
+                    )
+                });
+                let start_indent = match jsx_start {
+                    Some(column) if !ordered_root => column,
+                    _ if self.config.start_indented && !ordered_root => self.config.start_indent.get() as usize,
+                    _ => 0,
                 };
                 // Where a child of the ordered item just left would start: the ordered
                 // item was a root when nothing remains open, so no start indent applies.
@@ -1102,14 +1142,20 @@ impl Rule for MD007ULIndent {
             }
         }
 
-        // MkDocs/Python-Markdown requires 4-space indentation for nested list content.
-        // Enforce indent=4 and style=fixed regardless of user config.
-        if config.markdown_flavor() == crate::config::MarkdownFlavor::MkDocs {
+        // MkDocs/Python-Markdown requires 4-space indentation for nested list content,
+        // which `check` enforces for every MkDocs file. Warn once here when a configured
+        // flavor is MkDocs and the rule config asks for something else.
+        let mkdocs_configured = config.markdown_flavor() == crate::config::MarkdownFlavor::MkDocs
+            || config
+                .per_file_flavor
+                .values()
+                .any(|flavor| *flavor == crate::config::MarkdownFlavor::MkDocs);
+        if mkdocs_configured {
             if rule_config.indent_explicit && rule_config.indent.get() < 4 {
                 eprintln!(
                     "{} MD007: MkDocs flavor requires indent >= 4 \
                      (Python-Markdown enforces 4-space indentation). \
-                     Overriding indent={} to indent=4.",
+                     MkDocs files use indent=4 instead of indent={}.",
                     crate::utils::warning_label("config warning"),
                     rule_config.indent.get()
                 );
@@ -1118,14 +1164,14 @@ impl Rule for MD007ULIndent {
                 eprintln!(
                     "{} MD007: MkDocs flavor requires style=\"fixed\" \
                      (Python-Markdown uses fixed 4-space indentation). \
-                     Overriding style=\"text-aligned\" to style=\"fixed\".",
+                     MkDocs files use style=\"fixed\" instead of style=\"text-aligned\".",
                     crate::utils::warning_label("config warning")
                 );
             }
-            if rule_config.indent.get() < 4 {
-                rule_config.indent = crate::types::IndentSize::from_const(4);
-            }
-            rule_config.style = md007_config::IndentStyle::Fixed;
+        }
+        // The global flavor settles the config here, so `rumdl config` shows it.
+        if config.markdown_flavor() == crate::config::MarkdownFlavor::MkDocs {
+            rule_config = Self::mkdocs_config(rule_config);
         }
 
         Box::new(Self::from_config_struct(rule_config))
@@ -2660,17 +2706,28 @@ items:
 
     #[test]
     fn test_mkdocs_deeper_nesting_under_ordered() {
-        // `1. text` -> `    - sub` (4 spaces) -> `      - subsub` (6 spaces)
-        // The sub-item at 4 spaces is correct for MkDocs.
-        // The sub-sub-item at 6 spaces: parent is unordered at col 4 with content at col 6,
-        // so 6-space indent is text-aligned (correct).
+        // `1. text` -> `    - sub` (4 spaces) -> `        - subsub` (8 spaces).
+        // Python-Markdown nests an item only 4 spaces past its parent's marker, so
+        // the sub-sub-item belongs at 8. At 6 (aligned with `sub`'s text) it renders
+        // as a sibling of `sub`.
         let rule = MD007ULIndent::default();
-        let content = "1. text\n\n    - sub\n      - subsub";
+        let content = "1. text\n\n    - sub\n        - subsub";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
         let result = rule.check(&ctx).unwrap();
         assert!(
             result.is_empty(),
             "Deeper nesting under ordered list should be valid in MkDocs flavor, got: {result:?}"
+        );
+
+        let content = "1. text\n\n    - sub\n      - subsub";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+        let result = rule.check(&ctx).unwrap();
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert!(result[0].message.contains("Expected 8"), "{}", result[0].message);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "1. text\n\n    - sub\n        - subsub",
+            "Fix should nest the item 4 spaces past its parent"
         );
     }
 
@@ -4300,5 +4357,74 @@ items:
         assert!(result.is_empty(), "{result:?}");
         let ctx = LintContext::new("1. a\n      - b\n", crate::config::MarkdownFlavor::MkDocs, None);
         assert_eq!(rule.check(&ctx).unwrap().len(), 1, "6 is neither 4 nor 5");
+    }
+
+    /// A file can be MkDocs while the global flavor is not (`per-file-flavor`), so the
+    /// Python-Markdown indentation requirements must follow the file's flavor. A rule
+    /// built under the standard global flavor has to check and fix a MkDocs file
+    /// exactly as a rule built under a global MkDocs flavor does.
+    #[test]
+    fn test_mkdocs_file_flavor_matches_global_mkdocs_flavor() {
+        use crate::config::{Config, MarkdownFlavor, RuleConfig};
+
+        let with_md007 = |global: MarkdownFlavor, md007: &str| {
+            let mut config = Config::default();
+            config.global.flavor = global;
+            if !md007.is_empty() {
+                config.rules.insert(
+                    "MD007".into(),
+                    RuleConfig {
+                        severity: None,
+                        values: toml::from_str(md007).unwrap(),
+                    },
+                );
+            }
+            MD007ULIndent::from_config(&config)
+        };
+        let documents = [
+            "- item\n    - nested\n        - deeper\n",
+            "- item\n  - nested\n",
+            "- item\n   - nested\n",
+            "1. step\n\n    - nested\n",
+            "* a\n    * b\n\n    continuation\n",
+        ];
+        for md007 in [
+            "",
+            "indent = 2",
+            "style = \"text-aligned\"",
+            "indent = 3\nstyle = \"fixed\"",
+        ] {
+            let per_file = with_md007(MarkdownFlavor::Standard, md007);
+            let global = with_md007(MarkdownFlavor::MkDocs, md007);
+            for content in documents {
+                let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+                let messages = |rule: &dyn Rule| -> Vec<String> {
+                    rule.check(&ctx)
+                        .unwrap()
+                        .into_iter()
+                        .map(|w| format!("{}:{} {}", w.line, w.column, w.message))
+                        .collect()
+                };
+                assert_eq!(
+                    messages(per_file.as_ref()),
+                    messages(global.as_ref()),
+                    "config {md007:?}, content {content:?}"
+                );
+                assert_eq!(
+                    per_file.fix(&ctx).unwrap(),
+                    global.fix(&ctx).unwrap(),
+                    "config {md007:?}, content {content:?}"
+                );
+            }
+        }
+
+        // The 4-space nesting Python-Markdown requires is clean on a MkDocs file and
+        // still flagged on a standard one by the same rule.
+        let rule = with_md007(MarkdownFlavor::Standard, "");
+        let content = "- item\n    - nested\n";
+        let mkdocs = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert!(rule.check(&mkdocs).unwrap().is_empty());
+        let standard = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.check(&standard).unwrap().len(), 1);
     }
 }

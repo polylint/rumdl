@@ -191,6 +191,24 @@ impl RuleRegistry {
         filter_type_check_sentinels(schema.get(canonical)?)
     }
 
+    /// The keys that one table in the array option `key` of `rule` accepts.
+    ///
+    /// They come from the JSON Schema of the rule config, so only rules whose
+    /// config struct derives `schemars::JsonSchema` give them. Returns `None`
+    /// when the option is not an array of tables.
+    pub fn table_array_keys_for(&self, rule: &str, key: &str) -> Option<std::collections::BTreeSet<String>> {
+        let canonical = self.canonical_config_key(rule, key)?;
+        let properties = self
+            .rule_json_schemas
+            .get(rule)?
+            .get("properties")?
+            .get(canonical)?
+            .get("items")?
+            .get("properties")?
+            .as_object()?;
+        Some(properties.keys().cloned().collect())
+    }
+
     /// Resolve any rule name (canonical or alias) to its canonical form
     /// Returns None if the rule name is not recognized
     ///
@@ -316,6 +334,7 @@ impl StaticMap {
 /// `rule_alias_map_is_sorted` test holds new entries to that.
 pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("BLANK-LINE-AFTER-FRONTMATTER", "MD071"),
+    ("BLANKET-DISABLE", "MD098"),
     ("BLANKS-AROUND-FENCES", "MD031"),
     ("BLANKS-AROUND-HEADINGS", "MD022"),
     ("BLANKS-AROUND-HORIZONTAL-RULES", "MD065"),
@@ -323,6 +342,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("BLANKS-AROUND-TABLES", "MD058"),
     ("CHUNK-LABEL-SPACES", "MD079"),
     ("CJK-SPACING", "MD089"),
+    ("CLOSING-FENCE-INDENT", "MD101"),
     ("CODE-BLOCK-STYLE", "MD046"),
     ("CODE-FENCE-STYLE", "MD048"),
     ("COMMANDS-SHOW-OUTPUT", "MD014"),
@@ -346,6 +366,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("INVALID-ENCODING", "MD094"),
     ("INVISIBLE-CHARACTERS", "MD084"),
     ("LINE-LENGTH", "MD013"),
+    ("LINK-BOUNDARIES", "MD102"),
     ("LINK-CONFUSABLES", "MD095"),
     ("LINK-DESTINATION-WHITESPACE", "MD062"),
     ("LINK-FRAGMENTS", "MD051"),
@@ -355,6 +376,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("LIST-INDENT", "MD005"),
     ("LIST-ITEM-SPACING", "MD076"),
     ("LIST-MARKER-SPACE", "MD030"),
+    ("LITERAL-UNICODE", "MD099"),
     ("MD001", "MD001"),
     ("MD003", "MD003"),
     ("MD004", "MD004"),
@@ -445,6 +467,12 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("MD094", "MD094"),
     ("MD095", "MD095"),
     ("MD096", "MD096"),
+    ("MD097", "MD097"),
+    ("MD098", "MD098"),
+    ("MD099", "MD099"),
+    ("MD100", "MD100"),
+    ("MD101", "MD101"),
+    ("MD102", "MD102"),
     ("MERGE-CONFLICT", "MD092"),
     ("MISSING-CHUNK-LABELS", "MD078"),
     ("MKDOCS-NAV", "MD074"),
@@ -460,6 +488,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("NO-EMPTY-SECTIONS", "MD082"),
     ("NO-EXCESSIVE-EMPHASIS", "MD081"),
     ("NO-FORMATTING-IN-HEADINGS", "MD093"),
+    ("NO-FORMATTING-IN-TABLE-HEADERS", "MD097"),
     ("NO-HARD-TABS", "MD010"),
     ("NO-HR-BEFORE-HEADING", "MD090"),
     ("NO-INLINE-HTML", "MD033"),
@@ -499,6 +528,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("TOC-VALIDATION", "MD073"),
     ("UL-INDENT", "MD007"),
     ("UL-STYLE", "MD004"),
+    ("UNNECESSARY-ESCAPE", "MD100"),
     ("UNUSED-DISABLE-COMMENT", "MD087"),
 ]);
 

@@ -476,6 +476,12 @@ fn get_test_content_for_rule(rule_name: &str) -> Option<&'static str> {
         "MD091" => Some("<div align=\"center\">\n[Docs](/docs)\n</div>"),
         "MD092" => Some("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n"),
         "MD093" => Some("## Method `map()`"),
+        "MD097" => Some("| **Name** |\n| --- |\n"),
+        "MD098" => Some("<!-- rumdl-disable-line -->"),
+        "MD099" => Some("Press &uarr; to move."),
+        "MD100" => Some(r"foo\.bar"),
+        "MD101" => Some("```\ncode\n  ```\n"),
+        "MD102" => Some("[Navigation](../mkdocs.yml)"),
         // Invalid UTF-8 cannot be expressed in a &str; the rule is Unfixable either way.
         "MD094" => Some("Caf\u{FFFD}"),
         "MD095" => Some("[Trust me bro!](https://\u{0435}xample.com)"),
@@ -599,6 +605,10 @@ fn test_all_rules_systematic_coverage() {
         ("MD073", "enabled = true"),
         ("MD081", "max-per-paragraph = 1"),
         ("MD096", "column = 'Name'"),
+        (
+            "MD102",
+            "boundaries = [{ source = ['docs/**'], deny = ['mkdocs.yml'] }]",
+        ),
     ] {
         config.rules.insert(
             name.into(),
@@ -609,6 +619,8 @@ fn test_all_rules_systematic_coverage() {
         );
     }
     let dir = tempfile::tempdir().unwrap();
+    // MD102 anchors its globs at the project root.
+    config.project_root = Some(dir.path().to_path_buf());
     std::fs::create_dir(dir.path().join("docs")).unwrap();
     std::fs::write(
         dir.path().join("mkdocs.yml"),

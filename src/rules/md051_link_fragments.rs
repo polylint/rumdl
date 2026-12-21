@@ -890,7 +890,7 @@ impl Rule for MD051LinkFragments {
                 // by the source's own spelling of its directory holds it under
                 // that spelling instead, so a path written from the source is
                 // accepted when it is the same file.
-                LinkResolution::Target(target) => workspace_index.get_resolved_file(&target).or_else(|| {
+                LinkResolution::Target(target, _) => workspace_index.get_resolved_file(&target).or_else(|| {
                     let identity = target.canonicalize().ok()?;
                     crate::workspace_index::link_target_candidates(file_path, &cross_link.target_path)
                         .iter()
@@ -1003,6 +1003,26 @@ mod tests {
             assert!(warnings[0].message.contains("#missing-body"));
             assert!(warnings[1].message.contains("#missing-frontmatter"));
         }
+    }
+
+    #[test]
+    fn mdx_escaped_custom_header_id_is_recognized() {
+        let content = "## Config \\{#config\\}\n\n[link](#config)\n\n## Pipe ||pipe||\n\n[link](#pipe)\n";
+        let rule = MD051LinkFragments::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MDX, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 0, "{warnings:?}");
+    }
+
+    #[test]
+    fn escaped_and_pipe_custom_ids_stay_literal_in_standard_flavor() {
+        let content = "## Config \\{#config\\}\n\n[link](#config)\n\n## Pipe ||pipe||\n\n[link](#pipe)\n";
+        let rule = MD051LinkFragments::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].message.contains("#config"));
+        assert!(warnings[1].message.contains("#pipe"));
     }
 
     /// A directory holding `files`, spelled canonically as a lint run keys

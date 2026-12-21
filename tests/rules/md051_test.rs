@@ -3660,6 +3660,24 @@ fn test_attribute_anchor_inside_setext_heading_text_is_not_a_target() {
     assert_eq!(result[0].line, 5);
 }
 
+/// GitHub builds a heading's anchor from the rendered text, where a character
+/// reference stands for its character and a backslash escape for the literal
+/// punctuation after it, so the anchors spelled from the source are broken.
+#[test]
+fn test_github_anchor_reads_character_references_and_escapes() {
+    let content = "# Guide\n\n## Vec&lt;T&gt;\n\n## Tom &amp; Jerry\n\n## The \\_\\_init\\_\\_ method\n\n\
+        ## Box&#60;U&#x3E;\n\n## Tom &foo; Jerry\n\n\
+        [a](#vect) [b](#tom--jerry) [c](#the-__init__-method) [d](#boxu) [e](#tom-foo-jerry)\n\n\
+        [f](#veclttgt) [g](#tom-amp-jerry)\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let rule = MD051LinkFragments::new();
+    let result = rule.check(&ctx).unwrap();
+    let messages: Vec<_> = result.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("'#veclttgt'"), "{messages:?}");
+    assert!(messages[1].contains("'#tom-amp-jerry'"), "{messages:?}");
+}
+
 // Percent-encoded fragments in same-document links. A browser tries the
 // fragment as written, then percent-decoded once, and the cross-file path
 // already does the same.
@@ -4298,5 +4316,127 @@ mod inline_link_forms {
                 }
             }
         }
+    }
+}
+
+/// Forgejo slugs rendered heading text with `CleanValue`: punctuation, spaces
+/// and markup fold into one hyphen, while Unicode letters, numbers and `_`
+/// survive.
+mod forgejo_anchor_style {
+    use super::*;
+    use rumdl_lib::rules::md051_link_fragments::MD051Config;
+
+    fn rule() -> MD051LinkFragments {
+        MD051LinkFragments::from_config_struct(
+            toml::from_str::<MD051Config>("anchor-style = \"forgejo\"").expect("forgejo config"),
+        )
+    }
+
+    fn messages(content: &str) -> Vec<String> {
+        let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        rule().check(&ctx).unwrap().into_iter().map(|w| w.message).collect()
+    }
+
+    #[test]
+    fn config_selects_the_forgejo_style() {
+        let config: MD051Config = toml::from_str("anchor-style = \"forgejo\"").unwrap();
+        assert_eq!(config.anchor_style, AnchorStyle::Forgejo);
+    }
+
+    #[test]
+    fn issue_1109_headings_are_reachable() {
+        let content = "# 1.2 Foo bar\n\n# CI/CD Migration\n\n# The End - yay\n\n\
+                       [one](#1-2-foo-bar) [two](#ci-cd-migration) [three](#the-end-yay)\n";
+        let found = messages(content);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn github_spellings_are_not_forgejo_anchors() {
+        let content = "# 1.2 Foo bar\n\n# CI/CD Migration\n\n# The End - yay\n\n\
+                       [one](#12-foo-bar) [two](#cicd-migration) [three](#the-end---yay)\n";
+        let found = messages(content);
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn inline_markup_contributes_to_ids() {
+        let content = "# Using `foo_bar` and **bold**\n\n## See [the docs](https://example.com)\n\n\
+                       ### ![alt](img.png) Caption\n\n\
+                       [a](#using-foo_bar-and-bold) [b](#see-the-docs-https-example-com) [c](#alt-img-png-caption)\n";
+        let found = messages(content);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn unicode_and_underscores_survive() {
+        let content = "# 你好世界\n\n# Café au Lait\n\n# Привет Мир\n\n# foo_bar\n\n# _leading_\n\n\
+                       [a](#你好世界) [b](#café-au-lait) [c](#привет-мир) [d](#foo_bar) [e](#_leading_)\n";
+        let found = messages(content);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn empty_slugs_share_the_heading_namespace() {
+        assert!(messages("# !!!\n\n# ???\n\n# Heading\n\n[a](#heading) [b](#heading-1) [c](#heading-2)\n").is_empty());
+    }
+
+    #[test]
+    fn setext_ids_use_the_last_content_line() {
+        let found =
+            messages("First line\nsecond line\n===========\n\n[a](#second-line) [bad](#first-line-second-line)\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("#first-line-second-line"), "{found:?}");
+    }
+
+    #[test]
+    fn prefixed_and_unprefixed_ids_share_one_namespace() {
+        let content = "# Foo\n\n# User content foo\n\n[a](#foo) [b](#foo-1) [c](#user-content-foo-1)\n";
+        assert!(messages(content).is_empty());
+    }
+
+    #[test]
+    fn literal_and_generated_suffixes_are_reserved() {
+        let content = "# A-1\n\n# A\n\n# A\n\n# B\n\n# B\n\n# B-1\n\n[a](#a-2) [b](#b-1-1) [missing](#b-2)\n";
+        let found = messages(content);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("#b-2"), "{found:?}");
+    }
+
+    #[test]
+    fn html_markup_contributes_to_ids() {
+        let content = "# Alpha <a id=\"x\"></a>\n\n# Beta <!-- note -->\n\n\
+                       # <!-- hidden --> Gamma <a id=\"y\"></a>\n\n\
+                       [a](#alpha-a-id-x-a) [b](#beta-note) [c](#hidden-gamma-a-id-y-a)\n";
+        let found = messages(content);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn repeated_headings_get_numeric_suffixes() {
+        let content = "# Repeat\n\n# Repeat\n\n# Repeat\n\n\
+                       [a](#repeat) [b](#repeat-1) [c](#repeat-2) [d](#repeat-3)\n";
+        let found = messages(content);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("#repeat-3"), "{found:?}");
+    }
+
+    #[test]
+    fn did_you_mean_points_at_the_forgejo_anchor() {
+        let content = "## Purpose <!-- note -->\n\n[Purpose](#purpose-not)\n";
+        assert_eq!(
+            messages(content),
+            ["Link anchor '#purpose-not' does not exist in document headings (did you mean '#purpose-note'?)"]
+        );
+        assert!(messages("## Purpose <!-- note -->\n\n[Purpose](#purpose-note)\n").is_empty());
+    }
+
+    #[test]
+    fn a_typo_points_at_the_forgejo_anchor() {
+        let content = "# CI/CD Migration\n\n[CI](#ci-cd-migraton)\n";
+        assert_eq!(
+            messages(content),
+            ["Link anchor '#ci-cd-migraton' does not exist in document headings (did you mean '#ci-cd-migration'?)"]
+        );
     }
 }

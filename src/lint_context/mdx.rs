@@ -7,6 +7,7 @@
 use super::line_computation::spanned_lines;
 use super::{FootnoteRef, HtmlTag, LineInfo, ParsedImage, ParsedLink, ReferenceDef, SourcePositions};
 use crate::mdx_parser as markdown;
+use crate::utils::code_block_utils::{CodeBlockDetail, Enclosure};
 use markdown::mdast::{AttributeContent, AttributeValue, Node, ReferenceKind};
 use pulldown_cmark::LinkType;
 use std::borrow::Cow;
@@ -17,12 +18,18 @@ use std::sync::Once;
 
 pub(super) struct MdxContext {
     root: Node,
+    image_labels: Vec<(usize, usize)>,
     pub code_blocks: Vec<(usize, usize)>,
+    code_block_details: Vec<CodeBlockDetail>,
     pub code_spans: Vec<(usize, usize)>,
+    pub(super) sentence_delimiters: Vec<(usize, usize, usize)>,
     pub expressions: Vec<(usize, usize)>,
     pub comments: Vec<(usize, usize)>,
     text: Vec<(usize, usize)>,
     jsx: Vec<(usize, usize)>,
+    lists: Vec<(usize, usize)>,
+    list_items: Vec<(usize, usize)>,
+    thematic_break_starts: Vec<usize>,
     pub(super) esm: Vec<(usize, usize)>,
     /// Byte ranges of the tables markdown-rs reads, JSX-wrapped ones included
     pub(super) tables: Vec<(usize, usize)>,
@@ -89,23 +96,27 @@ fn parse_without_crashing<T, E: ToString>(parse: impl FnOnce() -> Result<T, E>) 
     }
 }
 
-/// The MDX syntax tree of `content` with every source position removed, as text:
-/// two documents with the same signature parse to the same structure and
-/// content. `None` when the document does not parse as MDX.
-pub(crate) fn structure_signature(content: &str) -> Option<String> {
+/// Compare parsed structure and literal values independently of source positions.
+/// Renumbering may also change the start value of an ordered list.
+pub(crate) fn structure_signature(content: &str, allow_list_start: bool) -> Option<String> {
     let mut root = parse_for_structure(content)?;
-    strip_positions(&mut root);
+    strip_positions(&mut root, allow_list_start);
     Some(format!("{root:?}"))
 }
 
-/// The byte range of each innermost block of `content` in source order, each
-/// widened to whole lines: containers (block quotes, lists, list items) are
-/// replaced by the blocks they hold. `None` when the document does not parse as
-/// MDX.
-pub(crate) fn leaf_block_ranges(content: &str) -> Option<Vec<std::ops::Range<usize>>> {
+pub(crate) struct MdxGuardSource {
+    pub body_start: usize,
+    pub signature: String,
+    pub blocks: Vec<std::ops::Range<usize>>,
+}
+
+/// Collect the original signature and the source ranges used to isolate unsafe
+/// edits in one parse. A list is one block so its sibling and parent relationships
+/// participate in the comparison.
+pub(super) fn guard_source(body: &str, body_start: usize, allow_list_start: bool) -> Option<MdxGuardSource> {
     fn collect(node: &Node, content: &str, ranges: &mut Vec<std::ops::Range<usize>>) {
         for child in node.children().into_iter().flatten() {
-            let container = matches!(child, Node::Blockquote(_) | Node::List(_) | Node::ListItem(_));
+            let container = matches!(child, Node::Blockquote(_));
             if container && child.children().is_some_and(|c| !c.is_empty()) {
                 collect(child, content, ranges);
                 continue;
@@ -122,10 +133,19 @@ pub(crate) fn leaf_block_ranges(content: &str) -> Option<Vec<std::ops::Range<usi
             }
         }
     }
-    let root = parse_for_structure(content)?;
-    let mut ranges = Vec::new();
-    collect(&root, content, &mut ranges);
-    Some(ranges)
+    let mut root = parse_for_structure(body)?;
+    let mut blocks = Vec::new();
+    collect(&root, body, &mut blocks);
+    for block in &mut blocks {
+        block.start += body_start;
+        block.end += body_start;
+    }
+    strip_positions(&mut root, allow_list_start);
+    Some(MdxGuardSource {
+        body_start,
+        signature: format!("{root:?}"),
+        blocks,
+    })
 }
 
 fn parse_for_structure(content: &str) -> Option<Node> {
@@ -145,13 +165,14 @@ fn mdx_parse_options() -> markdown::ParseOptions {
     options
 }
 
-fn strip_positions(node: &mut Node) {
+fn strip_positions(node: &mut Node, allow_list_start: bool) {
     if let Some(position) = node.position_mut() {
         *position = markdown::unist::Position::new(1, 1, 0, 1, 1, 0);
     }
     // The stops of an expression say where each slice of it sits in the source,
     // which is a position too.
     match node {
+        Node::List(list) if allow_list_start && list.ordered => list.start = None,
         Node::MdxFlowExpression(expression) => expression.stops.clear(),
         Node::MdxTextExpression(expression) => expression.stops.clear(),
         Node::MdxjsEsm(esm) => esm.stops.clear(),
@@ -160,7 +181,9 @@ fn strip_positions(node: &mut Node) {
         _ => {}
     }
     if let Some(children) = node.children_mut() {
-        children.iter_mut().for_each(strip_positions);
+        for child in children {
+            strip_positions(child, allow_list_start);
+        }
     }
 }
 
@@ -248,46 +271,130 @@ impl MdxContext {
         (html, components)
     }
 
-    pub(super) fn parse(content: &str, lines: &[LineInfo]) -> Option<Self> {
+    pub(super) fn parse(content: &str, body_start: usize) -> Option<Self> {
+        Self::parse_with_definitions(content, body_start, markdown::DocumentLabels::default())
+    }
+
+    /// Sort and merge ranges that overlap, so nested ranges collapse into the
+    /// outermost one. The input arrives in source order.
+    fn merge_ranges(ranges: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start < last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    /// The index of the disjoint, sorted range holding `pos`.
+    fn range_containing(ranges: &[(usize, usize)], pos: usize) -> Option<usize> {
+        let index = ranges.partition_point(|&(start, _)| start <= pos).checked_sub(1)?;
+        (pos < ranges[index].1).then_some(index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_for_test(content: &str, ctx: &super::LintContext<'_>) -> Option<Self> {
+        let body_start = ctx
+            .line_offsets
+            .get(ctx.front_matter_end_line())
+            .copied()
+            .unwrap_or(content.len());
+        Self::parse(content, body_start)
+    }
+
+    pub(super) fn parse_with_definitions(
+        content: &str,
+        body_start: usize,
+        definitions: markdown::DocumentLabels<'_>,
+    ) -> Option<Self> {
         // Front matter is metadata, not MDX. Mask it without changing source
         // offsets or line endings.
         let mut input = content.as_bytes().to_vec();
-        for line in lines {
-            if line.in_front_matter {
-                for byte in &mut input[line.byte_offset..line.byte_offset + line.byte_len] {
-                    if !matches!(*byte, b'\n' | b'\r') {
-                        *byte = b' ';
-                    }
-                }
+        for byte in &mut input[..body_start] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
             }
         }
         let options = mdx_parse_options();
         let source = std::str::from_utf8(&input).expect("masked UTF-8");
-        let (root, attribute_ranges) =
-            match parse_without_crashing(|| markdown::to_mdast_with_attribute_ranges(source, &options)) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    log::debug!("MDX syntax unavailable; retaining recovery context: {error}");
-                    return None;
-                }
-            };
+        let markdown::ParsedMdx {
+            root,
+            image_labels,
+            attribute_ranges,
+            fences,
+        } = match parse_without_crashing(|| markdown::parse_with_source_facts(source, &options, definitions)) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                log::debug!("MDX syntax unavailable; retaining recovery context: {error}");
+                return None;
+            }
+        };
+        let mut fences = fences.into_iter().peekable();
         let mut ctx = Self {
             root,
+            image_labels,
             code_blocks: Vec::new(),
+            code_block_details: Vec::new(),
             code_spans: Vec::new(),
+            sentence_delimiters: Vec::new(),
             expressions: attribute_ranges,
             comments: Vec::new(),
             text: Vec::new(),
             jsx: Vec::new(),
+            lists: Vec::new(),
+            list_items: Vec::new(),
+            thematic_break_starts: Vec::new(),
             esm: Vec::new(),
             tables: Vec::new(),
         };
+        let has_multiple_spaces = content.contains("  ");
         for node in nodes(&ctx.root) {
             let Some(pos) = node.position() else { continue };
             let range = (pos.start.offset, pos.end.offset);
             match node {
-                Node::Code(_) => ctx.code_blocks.push(range),
+                Node::Code(code) => {
+                    ctx.code_blocks.push(range);
+                    if let Some((_, closed)) = fences.next_if(|&(start, _)| start == range.0) {
+                        let (start, mut end) = range;
+                        // An unclosed fence owns the line ending before EOF
+                        // or the next container, just as CommonMark does.
+                        if !closed {
+                            if content[end..].starts_with("\r\n") {
+                                end += 2;
+                            } else if content[end..].starts_with(['\n', '\r']) {
+                                end += 1;
+                            }
+                        }
+                        let mut info_string = code.lang.clone().unwrap_or_default();
+                        if let Some(meta) = &code.meta {
+                            info_string.push(' ');
+                            info_string.push_str(meta);
+                        }
+                        ctx.code_block_details.push(CodeBlockDetail {
+                            start,
+                            end,
+                            is_fenced: true,
+                            info_string,
+                            content_column: None,
+                            closed,
+                            enclosing: Vec::new(),
+                        });
+                    }
+                }
+                Node::List(_) => ctx.lists.push(range),
+                Node::ListItem(_) => ctx.list_items.push(range),
+                Node::ThematicBreak(_) => ctx.thematic_break_starts.push(range.0),
                 Node::InlineCode(_) => ctx.code_spans.push(range),
+                Node::Emphasis(_) | Node::Strong(_) | Node::Delete(_) if has_multiple_spaces => {
+                    let width = match node {
+                        Node::Strong(_) => 2,
+                        Node::Delete(_) if content[range.0..range.1].starts_with("~~") => 2,
+                        _ => 1,
+                    };
+                    ctx.sentence_delimiters.push((range.0, range.1, width));
+                }
                 Node::Text(_) => ctx.text.push(range),
                 Node::MdxjsEsm(_) => ctx.esm.push(range),
                 Node::Table(_) => ctx.tables.push(range),
@@ -315,7 +422,154 @@ impl MdxContext {
         Some(ctx)
     }
 
-    pub(super) fn apply_lines(&self, lines: &mut [LineInfo]) {
+    pub(super) fn javascript_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.expressions.iter().chain(&self.comments).chain(&self.esm).copied()
+    }
+
+    pub(super) fn take_code_block_details(
+        &mut self,
+        content: &str,
+        shared: Vec<CodeBlockDetail>,
+    ) -> Vec<CodeBlockDetail> {
+        let mut native = std::mem::take(&mut self.code_block_details);
+        let mut shared = shared.into_iter().peekable();
+        for detail in &mut native {
+            while shared.next_if(|old| old.start < detail.start).is_some() {}
+            // Reuse modeled quote and list prefixes only for a block both
+            // parsers agree on. Prefix-sensitive consumers treat the others
+            // as opaque rather than guessing how to rewrite their markers.
+            let previous = shared.next_if(|old| {
+                let suffix = &content[old.end.min(detail.end)..old.end.max(detail.end)];
+                old.is_fenced
+                    && old.start == detail.start
+                    && old.closed == detail.closed
+                    && (suffix.is_empty()
+                        || (detail.closed && suffix.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))))
+            });
+            if let Some(previous) = previous {
+                *detail = previous;
+            } else {
+                detail.enclosing.push(Enclosure::Opaque { end: detail.end });
+            }
+        }
+        native
+    }
+
+    /// Each ordered list owns its direct item markers, including when a nested
+    /// list opens on the same line as the item containing it.
+    pub(super) fn ordered_lists(&self, content: &str, lines: &[LineInfo]) -> Vec<super::CommonMarkOrderedListInfo> {
+        nodes(&self.root)
+            .filter_map(|node| {
+                let Node::List(list) = node else { return None };
+                let start_value = u64::from(list.start?);
+                let items: Vec<_> = list
+                    .children
+                    .iter()
+                    .filter_map(|child| {
+                        let start = child.position()?.start.offset;
+                        let item = super::OrderedItemSource::at(content, lines, start)?;
+                        let line = &lines[item.line_num - 1];
+                        (!line.in_math_block && !line.in_mkdocstrings && !line.in_html_comment).then_some(item)
+                    })
+                    .collect();
+                (!items.is_empty()).then_some(super::CommonMarkOrderedListInfo { start_value, items })
+            })
+            .collect()
+    }
+
+    /// Where the marker of a list item the MDX tree starts at `start` stands.
+    /// The tree starts an item at the beginning of its line's indentation, and
+    /// of its quote markers, while the CommonMark code ranges start at the
+    /// marker. A position test has to read the marker, or the first item of an
+    /// indented block is placed differently from the items after it.
+    fn marker_offset(content: &str, start: usize) -> usize {
+        start
+            + content[start..]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+                .count()
+    }
+
+    /// Whether a node starting here may change what the line-level scans read:
+    /// the start is in code the CommonMark parse reads past its end, or outside
+    /// every JSX element.
+    fn applies_at(&self, commonmark_code: &[(usize, usize)], start: usize) -> bool {
+        super::LintContext::binary_search_ranges(commonmark_code, start)
+            || !super::LintContext::binary_search_ranges(&self.jsx, start)
+    }
+
+    /// Flag the lines that hold nothing but a thematic break the MDX tree reads.
+    /// CommonMark takes a run indented four or more columns for text, which the
+    /// line text alone cannot tell apart. A break sharing its line with a
+    /// container marker (`- ***`, `[^a]: ***`) is not flagged, as the flag
+    /// stands for the whole line.
+    pub(super) fn apply_thematic_breaks(
+        &self,
+        content: &str,
+        lines: &mut [LineInfo],
+        commonmark_code: &[(usize, usize)],
+    ) {
+        let unplaced = Self::merge_ranges(self.list_items.iter().copied().filter(|&(item_start, _)| {
+            lines[lines.partition_point(|l| l.byte_offset <= item_start) - 1]
+                .list_item
+                .is_none()
+        }));
+        for &start in &self.thematic_break_starts {
+            if !self.applies_at(commonmark_code, Self::marker_offset(content, start)) {
+                continue;
+            }
+            let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;
+            let line = &lines[idx];
+            let text = line.content(content);
+            let leading = text.len() - text.trim_start_matches([' ', '\t']).len();
+            // A break inside an item the item pass left unplaced belongs to
+            // that item, which the container checks cannot see.
+            let in_unplaced_item = Self::range_containing(&unplaced, start).is_some();
+            let line = &mut lines[idx];
+            if !in_unplaced_item
+                && start - line.byte_offset <= leading
+                && !line.in_math_block
+                && !line.in_mkdocstrings
+                && !line.in_html_comment
+                && !line.in_front_matter
+                && super::is_horizontal_rule_content(text.trim_matches([' ', '\t', '\r']))
+            {
+                line.is_horizontal_rule = true;
+            }
+        }
+    }
+
+    /// The outermost lists, merged, that hold an item a tab indents under a
+    /// paragraph. The MDX tree nests such an item where @mdx-js/mdx makes it a
+    /// sibling, so no item of that list, nested ones included, is placed from
+    /// the tree outside code.
+    fn tab_indented_lists(
+        &self,
+        content: &str,
+        lines: &[LineInfo],
+        commonmark_code: &[(usize, usize)],
+    ) -> Vec<(usize, usize)> {
+        let outermost = Self::merge_ranges(self.lists.iter().copied());
+        let mut tainted: Vec<usize> = Vec::new();
+        for &(start, _) in &self.list_items {
+            if super::LintContext::binary_search_ranges(commonmark_code, Self::marker_offset(content, start)) {
+                continue;
+            }
+            let line = &lines[lines.partition_point(|l| l.byte_offset <= start) - 1];
+            let marker = &line.content(content)[start - line.byte_offset..];
+            let indent = marker.len() - marker.trim_start_matches([' ', '\t']).len();
+            if marker[..indent].contains('\t')
+                && let Some(list) = Self::range_containing(&outermost, start)
+            {
+                tainted.push(list);
+            }
+        }
+        tainted.sort_unstable();
+        tainted.dedup();
+        tainted.into_iter().map(|list| outermost[list]).collect()
+    }
+
+    pub(super) fn apply_lines(&self, content: &str, lines: &mut [LineInfo], commonmark_code: &[(usize, usize)]) {
         for line in lines.iter_mut() {
             // JSX is not literal HTML, including lowercase intrinsic elements.
             line.in_html_block = false;
@@ -324,6 +578,45 @@ impl MdxContext {
             line.in_jsx_expression = false;
             line.in_mdx_comment = false;
             line.in_esm_block = false;
+        }
+        // The MDX tree opens the items its reading of the text opens. CommonMark
+        // reads a line indented four or more columns under a paragraph as that
+        // paragraph's text, and after a JSX child fence it can stay inside code
+        // past the closing tag. The children of a JSX element keep the reading
+        // of the lines around them.
+        let tab_lists = self.tab_indented_lists(content, lines, commonmark_code);
+        for &(start, _) in &self.list_items {
+            let marker_at = Self::marker_offset(content, start);
+            if !self.applies_at(commonmark_code, marker_at) {
+                continue;
+            }
+            let in_code = super::LintContext::binary_search_ranges(commonmark_code, marker_at);
+            if !in_code && Self::range_containing(&tab_lists, start).is_some() {
+                continue;
+            }
+            let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;
+            let line = &mut lines[idx];
+            if line.list_item.is_none() && !line.in_math_block && !line.in_mkdocstrings && !line.in_html_comment {
+                let col = start - line.byte_offset;
+                let marker = &line.content(content)[col..];
+                // The bundled tree reads a footnote definition's text as an item
+                // where @mdx-js/mdx reads plain text, so an item that follows
+                // anything but quote markers and indentation keeps the CommonMark
+                // reading.
+                if !in_code
+                    && !line.content(content)[..col]
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '>'))
+                {
+                    continue;
+                }
+                let ordered = marker
+                    .trim_start_matches([' ', '\t'])
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit);
+                line.list_item = super::line_computation::list_item_info(marker, col, ordered).map(Box::new);
+            }
         }
         for &(start, end) in &self.esm {
             mark_lines(lines, start, end, |line| line.in_esm_block = true);
@@ -493,11 +786,13 @@ impl MdxContext {
                     .map_or(start + 1, |p| p.end.offset);
                 Cow::Borrowed(&content[start + 1..label_end])
             } else {
-                let Some(label) = image_label(&content[start..end], link_type, title.is_some()) else {
+                // Nested images can have tokens without a corresponding AST
+                // node, so match the image by its opening byte offset.
+                let Ok(index) = self.image_labels.binary_search_by_key(&start, |&(open, _)| open) else {
                     log::debug!("MDX image label unavailable at {start}..{end}");
                     continue;
                 };
-                Cow::Borrowed(label)
+                Cow::Borrowed(&content[start + 2..self.image_labels[index].1 - 1])
             };
             let url = Cow::Owned(url.to_owned());
             let title = title.or_else(|| {
@@ -605,6 +900,16 @@ fn jsx_tag_end(content: &str, start: usize, limit: usize, expressions: &[(usize,
 /// expression. Counting braces cannot distinguish strings, regex literals,
 /// comments, templates, or JSX nested in an expression.
 fn parse_expression(value: &str, kind: &markdown::MdxExpressionKind) -> markdown::MdxSignal {
+    // Mintlify-style heading IDs are opaque markup in Markdown prose. Keeping
+    // them as brace nodes preserves their source range and the surrounding MDX.
+    if matches!(kind, markdown::MdxExpressionKind::Expression)
+        && value
+            .strip_prefix('#')
+            .is_some_and(crate::utils::header_id_utils::is_valid_custom_id)
+    {
+        return markdown::MdxSignal::Ok;
+    }
+
     let allocator = oxc_allocator::Allocator::default();
     let source_type = oxc_span::SourceType::jsx();
     let empty = oxc_parser::Parser::new(&allocator, value, source_type).parse();
@@ -646,7 +951,7 @@ fn reference_type(kind: &ReferenceKind) -> LinkType {
 /// Image nodes store decoded alt text rather than children. Find the label
 /// from the resource/reference suffix so brackets inside JSX and code in the
 /// alt text cannot truncate a link-style fix.
-fn image_label(source: &str, kind: LinkType, has_title: bool) -> Option<&str> {
+pub(crate) fn image_label(source: &str, kind: LinkType, has_title: bool) -> Option<&str> {
     let bytes = source.as_bytes();
     let suffix = bytes.len().checked_sub(1)?;
     let label_end = match kind {
@@ -725,10 +1030,64 @@ mod tests {
     fn context(content: &str) -> LintContext<'_> {
         let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
         assert!(
-            MdxContext::parse(content, &ctx.lines).is_some(),
+            MdxContext::parse_for_test(content, &ctx).is_some(),
             "MDX parse failed: {content}"
         );
         ctx
+    }
+
+    #[test]
+    fn custom_ids_keep_native_mdx_structure() {
+        for prefix in ["## Heading {#custom-id}", "Text {#custom_id:1}", "{#custom-id}"] {
+            let content = format!("{prefix}\n\n* item\n\n  <Tip>\n  Text\n  </Tip>\n");
+            let mdx = MdxContext::parse(&content, 0).unwrap();
+            let anchor = content.find("{#").unwrap();
+            assert!(mdx.expressions.contains(&(anchor, prefix.len())));
+            let component = content.find("<Tip>").unwrap();
+            let component_end = content.find("</Tip>").unwrap() + "</Tip>".len();
+            assert!(mdx.jsx.contains(&(component, component_end)));
+            assert!(structure_signature(&content, false).is_some());
+        }
+    }
+
+    #[test]
+    fn custom_ids_do_not_validate_javascript_attributes_or_malformed_expressions() {
+        for content in [
+            "<Tip id={#custom-id} />\n",
+            "<Tip {#custom-id} />\n",
+            "Text {#}\n",
+            "Text {#custom-id + value}\n",
+            "Text {#custom-id\n}\n",
+        ] {
+            assert!(MdxContext::parse(content, 0).is_none(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn mdx_jsx_fence_details_agree_with_the_native_code_node() {
+        for (marker, newline, prefix) in [("```", "\n", ""), ("~~~~", "\r\n", "> ")] {
+            let lines = [
+                "<Accordion>".to_owned(),
+                format!("  {marker}python"),
+                String::new(),
+                "  x = 1".to_owned(),
+                format!("  {marker}"),
+                "</Accordion>".to_owned(),
+            ];
+            let mut content = String::new();
+            for line in lines {
+                content.push_str(prefix);
+                content.push_str(&line);
+                content.push_str(newline);
+            }
+            let ctx = context(&content);
+            let detail = &ctx.code_block_details[0];
+            assert_eq!(ctx.code_block_details.len(), 1, "{content:?}");
+            assert_eq!(detail.start, content.find(marker).unwrap(), "{content:?}");
+            assert_eq!(detail.end, content.rfind(marker).unwrap() + marker.len(), "{content:?}");
+            assert_eq!(detail.info_string, "python", "{content:?}");
+            assert!(detail.closed && detail.is_fenced, "{content:?}");
+        }
     }
 
     #[test]
@@ -746,7 +1105,7 @@ mod tests {
             for newline in ["\n", "\r\n"] {
                 let content = source.replace('\n', newline);
                 let ctx = context(&content);
-                let mdx = MdxContext::parse(&content, &ctx.lines).unwrap();
+                let mdx = MdxContext::parse_for_test(&content, &ctx).unwrap();
                 assert_eq!(
                     mdx.expressions,
                     vec![(content.find('{').unwrap(), content.rfind('}').unwrap() + 1)],
@@ -760,7 +1119,7 @@ mod tests {
         }
         let content = "{before}\n\n<A b={after} />\n\n{tail}";
         let ctx = context(content);
-        let mdx = MdxContext::parse(content, &ctx.lines).unwrap();
+        let mdx = MdxContext::parse_for_test(content, &ctx).unwrap();
         let slices: Vec<_> = mdx
             .expressions
             .iter()
@@ -780,7 +1139,7 @@ mod tests {
         for newline in ["\n", "\r\n"] {
             let content = source.replace('\n', newline);
             let ctx = context(&content);
-            let mdx = MdxContext::parse(&content, &ctx.lines).unwrap();
+            let mdx = MdxContext::parse_for_test(&content, &ctx).unwrap();
             let (links, images) = mdx.links_and_images(&content, &ctx.lines);
             assert_eq!(links.len(), 5);
             assert_eq!(images.len(), 5);
@@ -861,7 +1220,7 @@ mod tests {
             for newline in ["\n", "\r\n"] {
                 let content = source.replace('\n', newline);
                 let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
-                let actual = MdxContext::parse(&content, &ctx.lines);
+                let actual = MdxContext::parse_for_test(&content, &ctx);
                 let expected = parse_without_crashing(|| upstream::to_mdast(&content, &options)).ok();
                 assert_eq!(
                     actual.as_ref().map(|mdx| format!("{:?}", mdx.root)),
@@ -880,7 +1239,7 @@ mod tests {
             "<span>\\</span>\r\ntext\r\n===",
         ] {
             let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
-            assert!(MdxContext::parse(content, &ctx.lines).is_none());
+            assert!(MdxContext::parse_for_test(content, &ctx).is_none());
             assert_eq!(ctx.content, content);
         }
     }
@@ -902,7 +1261,7 @@ mod tests {
         ] {
             let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
             assert!(
-                MdxContext::parse(content, &ctx.lines).is_none(),
+                MdxContext::parse_for_test(content, &ctx).is_none(),
                 "expected recovery context for {content:?}"
             );
             assert_eq!(ctx.content, content);
@@ -939,7 +1298,7 @@ mod tests {
         ] {
             let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
             assert!(
-                MdxContext::parse(content, &ctx.lines).is_some(),
+                MdxContext::parse_for_test(content, &ctx).is_some(),
                 "expected an MDX parse for {content:?}"
             );
         }
@@ -1167,6 +1526,35 @@ mod tests {
             assert_eq!(ctx.images[0].alt_text, expected, "{source}");
         }
     }
+
+    #[test]
+    fn image_labels_use_the_mdx_closing_bracket() {
+        let label = r#"{"[x]( <foo)"}"#;
+        let source = format!("![{label}]( url> ) ![a ![b](b)](c) ![](d)");
+        let ctx = context(&source);
+        let images: Vec<_> = ctx
+            .images
+            .iter()
+            .map(|i| (i.alt_text.as_ref(), i.url.as_ref()))
+            .collect();
+        assert_eq!(images, [(label, "url>"), ("a ![b](b)", "c"), ("", "d")]);
+    }
+
+    #[test]
+    fn image_labels_end_before_a_quoted_destination_and_title() {
+        for sample in [
+            "> ![a\n> b](u\n>\"see ]( text\")",
+            "> ![a\n> b](u\n> \"see ]( text\")",
+            "> ![a\n> b](u\n>'see ]( text')",
+        ] {
+            let ctx = context(sample);
+            assert_eq!(ctx.images.len(), 1, "{sample}");
+            assert_eq!(ctx.images[0].alt_text, "a\n> b", "{sample}");
+            assert_eq!(ctx.images[0].url, "u", "{sample}");
+            assert_eq!(ctx.images[0].title.as_deref(), Some("see ]( text"), "{sample}");
+        }
+    }
+
     #[test]
     fn image_suffixes_do_not_confuse_label_brackets_with_destinations() {
         for alt in ["plain", "a `]` b", "a <Badge title=\"]\" /> b", "a [nested](url) b"] {

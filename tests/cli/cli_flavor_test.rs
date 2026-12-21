@@ -21,6 +21,374 @@ fn run_rumdl(dir: &std::path::Path, args: &[&str]) -> (bool, String, String) {
 }
 
 #[test]
+fn compact_admonitions_report_body_diagnostics_only_in_rendered_markdown() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    let check = |source: &str, flavor: &str| {
+        fs::write(&path, source).unwrap();
+        let (success, stdout, stderr) = run_rumdl(
+            dir.path(),
+            &[
+                "check",
+                "--no-cache",
+                "--isolated",
+                "--flavor",
+                flavor,
+                "--enable",
+                "MD057,MD022,MD025",
+                "--output-format",
+                "json",
+                "doc.md",
+            ],
+        );
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{error}: {stderr}"));
+        assert_eq!(success, entries.is_empty(), "{stderr}: {stdout}");
+        entries
+            .into_iter()
+            .map(|e| (e["rule"].as_str().unwrap().to_string(), e["line"].as_u64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let body = |prefix: &str, indent: &str, marker: &str| {
+        format!("# Home\n\n{prefix}{indent}{marker}\n\n{indent}    [](missing.md)\n{indent}    # Again\n")
+    };
+    for marker in ["!!! note", "!!!note", "???tip", "???+warning \"Title\""] {
+        let source = body("", "", marker);
+        assert_eq!(
+            check(&source, "mkdocs"),
+            [("MD057".into(), 5), ("MD022".into(), 6), ("MD025".into(), 6)],
+            "{marker}"
+        );
+        assert!(check(&source, "standard").is_empty(), "{marker}");
+    }
+    for parent in ["- Item\n\n", "1. Item\n\n", "!!! example\n\n", "=== \"Tab\"\n\n"] {
+        assert_eq!(
+            check(&body(parent, "    ", "!!!note"), "mkdocs"),
+            [("MD057".into(), 7), ("MD022".into(), 8), ("MD025".into(), 8)],
+            "{parent}"
+        );
+    }
+    for (prefix, indent, marker) in [
+        ("", "", "!!!note!"),
+        ("", "", "!!!note bad!"),
+        ("", "", "!!!note \"unfinished"),
+        ("", "    ", "!!!note"),
+        ("!!! example\n\n", "        ", "!!!note"),
+    ] {
+        assert!(
+            check(&body(prefix, indent, marker), "mkdocs").is_empty(),
+            "{prefix:?}{indent}{marker}"
+        );
+    }
+    let back_to_parent = "# Home\n\n!!! example\n\n    ???note\n        Inner.\n\n    Outer.\n    # Again\n";
+    assert_eq!(
+        check(back_to_parent, "mkdocs"),
+        [("MD022".into(), 9), ("MD025".into(), 9)]
+    );
+    let mixed = "# Home\n\n- Item\n\n \t!!!note\n\n        Outer.\n        # Again\n";
+    assert_eq!(check(mixed, "mkdocs"), [("MD022".into(), 8), ("MD025".into(), 8)]);
+    for wrapper in [
+        "<div>",
+        "<div\n class=\"raw\">",
+        "<pre>",
+        "<div markdown>",
+        "<div\n markdown>",
+    ] {
+        let close = if wrapper == "<pre>" { "</pre>" } else { "</div>" };
+        let source = format!("# Home\n\n{wrapper}\n!!!note\n\n    [](missing.md)\n    # Again\n\n{close}\n");
+        let warnings = check(&source, "mkdocs");
+        let offset = wrapper.matches('\n').count() as u64;
+        if wrapper.contains("markdown") {
+            assert_eq!(
+                warnings,
+                [
+                    ("MD057".into(), 6 + offset),
+                    ("MD022".into(), 7 + offset),
+                    ("MD025".into(), 7 + offset)
+                ]
+            );
+        } else {
+            assert!(warnings.is_empty(), "{wrapper}: {warnings:?}");
+        }
+    }
+    let after_html_example =
+        "# Home\n\n<div markdown>\n```html\n<div>\n```\n</div>\n\n!!!note\n\n    [](missing.md)\n    # Again\n";
+    assert_eq!(
+        check(after_html_example, "mkdocs"),
+        [("MD057".into(), 11), ("MD022".into(), 12), ("MD025".into(), 12)]
+    );
+    let list_html =
+        "# Home\n\n- Item\n\n    <div>\n\n    !!!note\n\n        [](missing.md)\n        # Again\n\n    </div>\n";
+    assert_eq!(
+        check(list_html, "mkdocs"),
+        [("MD057".into(), 9), ("MD022".into(), 10), ("MD025".into(), 10)]
+    );
+    let nested_raw = "# Home\n\n<div>\ntext <div>inner</div>\n!!!note\n\n    [](missing.md)\n    # Again\n\n</div>\n";
+    assert!(check(nested_raw, "mkdocs").is_empty());
+    let literal_comment = "```text\n<!--\n```\n\n<div>\n!!!note\n\n    [](missing.md)\n</div>\n";
+    assert!(check(literal_comment, "mkdocs").is_empty());
+    for (tag, text) in [
+        ("script", "const tag = \"<script>\";"),
+        ("script", "const example = \"<!--\";"),
+        ("style", ".note::before { content: '<style>'; }"),
+    ] {
+        let source = format!("<{tag}>\n{text}\n</{tag}>\n\n!!!note\n\n    [](missing.md)\n");
+        assert_eq!(check(&source, "mkdocs"), [("MD057".into(), 7)], "{tag}: {text}");
+    }
+    for prefix in [
+        "<div>\n\n    <p>Example</p>\n    </div>",
+        "<span>a</span> <div class=\"x\">",
+    ] {
+        let source = format!("{prefix}\n\n!!!note\n\n    [](missing.md)\n");
+        assert_eq!(
+            check(&source, "mkdocs"),
+            [("MD057".into(), prefix.lines().count() as u64 + 4)],
+            "{prefix:?}"
+        );
+    }
+    let after_inline_close = "<div>\n\ntext </div>\n\n!!!note\n\n    [](missing.md)\n";
+    assert_eq!(check(after_inline_close, "mkdocs"), [("MD057".into(), 7)]);
+    for literal in [
+        "<div>\n\n- raw item\n</div>\n\n    !!!note\n        [missing](missing.md)\n",
+        "<![CDATA[\n\n!!!note\n    [missing](missing.md)\n\n]]>\n",
+        "<?instruction\n\n!!!note\n    [missing](missing.md)\n\n?>\n",
+    ] {
+        assert!(check(literal, "mkdocs").is_empty(), "{literal}");
+    }
+    let after_inline_comment = "- item <!-- note -->\n\n    !!!note\n        [missing](missing.md)\n";
+    assert_eq!(check(after_inline_comment, "mkdocs"), [("MD057".into(), 4)]);
+    let fenced = format!("# Home\n\n```markdown\n{}```\n", body("", "", "!!!note"));
+    assert!(check(&fenced, "mkdocs").is_empty());
+}
+
+#[test]
+fn compact_admonition_spacing_fixes_preserve_literal_code() {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    let literal = "    prefix\n    !!!note\n        literal\n    suffix\n";
+    assert!(Parser::new(literal).any(|e| matches!(e, Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)))));
+    let literal = format!("{literal}\n<pre>\n!!!note\n    stays literal\n</pre>\n");
+    for marker in ["!!!note", "???tip", "???+tip"] {
+        let literal = literal.replace("!!!note", marker);
+        let source = format!("{literal}\nLead\n{marker}\n    Body\nTail\n");
+        let expected = format!("{literal}\nLead\n\n{marker}\n    Body\n\nTail\n");
+        fs::write(&path, &source).unwrap();
+        for _ in 0..2 {
+            let (ok, stdout, stderr) = run_rumdl(
+                dir.path(),
+                &[
+                    "fmt",
+                    "--no-cache",
+                    "--isolated",
+                    "--flavor",
+                    "mkdocs",
+                    "--enable",
+                    "MD031",
+                    "doc.md",
+                ],
+            );
+            assert!(ok, "{stdout}: {stderr}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{marker}");
+        }
+    }
+}
+
+#[test]
+fn reflow_preserves_adjacent_mkdocs_admonitions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    for space in ["", " "] {
+        let source = format!(
+            "!!!{space}note\n    First paragraph is a reasonably long line.\n!!!{space}warning\n    Second paragraph is also fairly long.\n"
+        );
+        let expected = format!(
+            "!!!{space}note\n    First paragraph is a reasonably\n    long line.\n!!!{space}warning\n    Second paragraph is also fairly\n    long.\n"
+        );
+        fs::write(&path, source).unwrap();
+        for _ in 0..2 {
+            let (ok, stdout, stderr) = run_rumdl(
+                dir.path(),
+                &[
+                    "check",
+                    "--fix",
+                    "--no-cache",
+                    "--isolated",
+                    "--flavor",
+                    "mkdocs",
+                    "--enable",
+                    "MD013",
+                    "-c",
+                    "MD013.reflow=true",
+                    "-c",
+                    "MD013.reflow-mode=\"normalize\"",
+                    "-c",
+                    "MD013.line-length=35",
+                    "doc.md",
+                ],
+            );
+            assert!(ok, "{stdout}: {stderr}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn mkdocs_fence_spacing_preserves_spaced_details_inside_indented_code() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    let source = "    sample\n    ??? details\n    literal text\n\nLead\n??? details\n    Body\nTail\n";
+    let expected = "    sample\n    ??? details\n    literal text\n\nLead\n\n??? details\n    Body\n\nTail\n";
+    fs::write(&path, source).unwrap();
+    for _ in 0..2 {
+        let (ok, stdout, stderr) = run_rumdl(
+            dir.path(),
+            &[
+                "check",
+                "--fix",
+                "--no-cache",
+                "--isolated",
+                "--flavor",
+                "mkdocs",
+                "--enable",
+                "MD031",
+                "doc.md",
+            ],
+        );
+        assert!(ok, "{stdout}: {stderr}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    let nested = "!!!note\n    ???tip\n        Child\n    Parent\nTail\n";
+    let spaced = "!!!note\n\n    ???tip\n        Child\n\n    Parent\n\nTail\n";
+    fs::write(&path, nested).unwrap();
+    let (ok, stdout, stderr) = run_rumdl(
+        dir.path(),
+        &[
+            "check",
+            "--fix",
+            "--no-cache",
+            "--isolated",
+            "--flavor",
+            "mkdocs",
+            "--enable",
+            "MD031",
+            "doc.md",
+        ],
+    );
+    assert!(ok, "{stdout}: {stderr}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), spaced);
+}
+
+#[test]
+fn compact_admonition_spacing_respects_html_content_mode() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    for (open, close, block) in [
+        ("<p markdown>", "</p>", false),
+        ("<div markdown=\"\">", "</div>", false),
+        ("<div markdown>", "</div>", true),
+        ("<summary markdown=\"1\">", "</summary>", false),
+        (
+            "<div markdown=\"span\">\n<div markdown=\"block\">",
+            "</div>\n</div>",
+            false,
+        ),
+        ("<p markdown=\"block\">", "</p>", true),
+    ] {
+        let input = format!("{open}\nLead\n!!!note\n    Body\nTail\n{close}\n");
+        fs::write(&path, &input).unwrap();
+        let (ok, stdout, stderr) = run_rumdl(
+            dir.path(),
+            &[
+                "fmt",
+                "--no-cache",
+                "--isolated",
+                "--flavor",
+                "mkdocs",
+                "--enable",
+                "MD031",
+                "doc.md",
+            ],
+        );
+        assert!(ok, "{stdout}: {stderr}");
+        let expected = if block {
+            input.replace("Lead\n", "Lead\n\n").replace("Body\n", "Body\n\n")
+        } else {
+            input
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{open}");
+    }
+}
+
+#[test]
+fn admonition_after_an_end_tag_with_text_after_its_name_is_read() {
+    // Python-Markdown ends the element at each of these end tags, so the
+    // admonition after it holds a paragraph, not an indented code block.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("cfg.toml"),
+        "[global]\nflavor = \"mkdocs\"\nenable = [\"MD046\"]\n[MD046]\nstyle = \"fenced\"\n",
+    )
+    .unwrap();
+    for end in ["</div>", "</div foo>", "</DIV/>"] {
+        let input = format!("# T\n\n<div>\nx\n{end}\n\n!!! note\n\n    Body text.\n");
+        fs::write(dir.path().join("doc.md"), &input).unwrap();
+        let (_, stdout, stderr) = run_rumdl(dir.path(), &["check", "--no-cache", "--config", "cfg.toml", "doc.md"]);
+        assert!(!stdout.contains("MD046"), "{end}: {stdout} {stderr}");
+    }
+    // A positive control: an indented block outside an admonition is reported.
+    fs::write(dir.path().join("doc.md"), "# T\n\nText.\n\n    code\n").unwrap();
+    let (_, stdout, stderr) = run_rumdl(dir.path(), &["check", "--no-cache", "--config", "cfg.toml", "doc.md"]);
+    assert!(stdout.contains("MD046"), "{stdout} {stderr}");
+}
+
+#[test]
+fn compact_admonition_headers_confirm_the_table_in_their_body() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    for (header, confirmed) in [
+        ("!!!note", true),
+        ("???détail_2", true),
+        ("???+note\twide", true),
+        ("!!!note bad!", false),
+    ] {
+        fs::write(&path, format!("{header}\n    |a|b|\n    |-|-|\n    |x|\n")).unwrap();
+        let (success, stdout, stderr) = run_rumdl(
+            dir.path(),
+            &[
+                "check",
+                "--no-cache",
+                "--isolated",
+                "--flavor",
+                "mkdocs",
+                "--enable",
+                "MD056",
+                "--output-format",
+                "json",
+                "doc.md",
+            ],
+        );
+        let warnings: Vec<serde_json::Value> =
+            serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{error}: {stderr}"));
+        assert_eq!(success, !confirmed, "{header}: {stdout}");
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|w| (w["rule"].as_str(), w["line"].as_u64()))
+                .collect::<Vec<_>>(),
+            if confirmed {
+                vec![(Some("MD056"), Some(4))]
+            } else {
+                vec![]
+            },
+            "{header}"
+        );
+    }
+}
+
+#[test]
 fn test_flavor_cli_option_recognized() {
     let temp_dir = tempdir().unwrap();
     let md_path = temp_dir.path().join("test.md");
@@ -475,6 +843,45 @@ Regular paragraph.
 
     // Run with MDX flavor - command completing without panic is the test
     let (_success, _stdout, _stderr) = run_rumdl(temp_dir.path(), &["check", "--flavor", "mdx", "test.mdx"]);
+}
+
+#[test]
+fn mdx_custom_heading_id_preserves_jsx_in_lists_during_formatting() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("example.mdx");
+    let heading = "## Heading {#custom-id}\n\n";
+    let item = "*   First item\n\n    <Tip>\n    Some tip text:\n\n    - Nested item\n    </Tip>\n";
+    let formatted_item = "* First item\n\n  <Tip>\n  Some tip text:\n\n  - Nested item\n  </Tip>\n";
+    let prose = "\nA paragraph\nthat can reflow.\n";
+    for (rule, expected) in [
+        ("MD030", format!("{heading}{formatted_item}{prose}")),
+        ("MD013", format!("{heading}{item}\nA paragraph that can reflow.\n")),
+    ] {
+        fs::write(&path, format!("{heading}{item}{prose}")).unwrap();
+        for pass in 1..=2 {
+            let (success, stdout, stderr) = run_rumdl(
+                dir.path(),
+                &[
+                    "fmt",
+                    "--no-cache",
+                    "--isolated",
+                    "--flavor",
+                    "mdx",
+                    "--enable",
+                    rule,
+                    "--config",
+                    "MD013.line-length = 0",
+                    "--config",
+                    "MD013.reflow = true",
+                    "--config",
+                    "MD013.reflow-mode = 'normalize'",
+                    "example.mdx",
+                ],
+            );
+            assert!(success, "{rule} pass {pass}: {stdout} {stderr}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{rule} pass {pass}");
+        }
+    }
 }
 
 #[test]
@@ -988,6 +1395,65 @@ enable = ["MD051"]
         root_flagged[0].contains("#getting-started-advanced'"),
         "a file the global gfm flavor applies to must keep GitHub anchors. \
          Got: {root_flagged:?}\nstdout: {stdout}"
+    );
+}
+
+/// Regression test: MD007 applies the MkDocs indentation requirements to a file
+/// `per-file-flavor` hands to MkDocs, not only under a global MkDocs flavor.
+///
+/// Python-Markdown nests a list item only when it is indented four spaces past its
+/// parent. Re-indenting the nested item below to two spaces turns it into a sibling
+/// in the rendered page, so it must be clean under MkDocs and left untouched by
+/// `fmt`, while the same file outside the glob still follows the standard flavor.
+#[test]
+fn test_per_file_flavor_selects_md007_mkdocs_indentation() {
+    let temp_dir = tempdir().unwrap();
+
+    let config_content = r#"
+[global]
+enable = ["MD007"]
+
+[per-file-flavor]
+"docs/**/*.md" = "mkdocs"
+"#;
+    fs::write(temp_dir.path().join(".rumdl.toml"), config_content).unwrap();
+
+    let content = "# Title\n\n- item\n    - nested\n        - deeper\n";
+    let docs_dir = temp_dir.path().join("docs");
+    fs::create_dir(&docs_dir).unwrap();
+    let docs_page = docs_dir.join("page.md");
+    fs::write(&docs_page, content).unwrap();
+    // Control: the same file outside the per-file-flavor glob.
+    let root_page = temp_dir.path().join("page.md");
+    fs::write(&root_page, content).unwrap();
+
+    let (_, stdout, stderr) = run_rumdl(temp_dir.path(), &["check", "--no-cache", "."]);
+    let md007_lines = |in_docs: bool| -> Vec<&str> {
+        stdout
+            .lines()
+            .filter(|line| line.contains("MD007") && line.contains("docs") == in_docs)
+            .collect()
+    };
+    assert!(
+        md007_lines(true).is_empty(),
+        "4-space nesting is what Python-Markdown requires in a mkdocs file.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        md007_lines(false).len(),
+        2,
+        "the standard flavor still expects 2-space nesting.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let (_, stdout, stderr) = run_rumdl(temp_dir.path(), &["fmt", "--no-cache", "."]);
+    assert_eq!(
+        fs::read_to_string(&docs_page).unwrap(),
+        content,
+        "fmt must not re-indent a mkdocs file.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&root_page).unwrap(),
+        "# Title\n\n- item\n  - nested\n    - deeper\n",
+        "stdout: {stdout}\nstderr: {stderr}"
     );
 }
 

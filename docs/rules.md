@@ -8,7 +8,7 @@ description: "Every lint rule rumdl implements, grouped by headings, lists, whit
 
 ## Introduction
 
-rumdl implements <!-- RULE_COUNT -->90<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
+rumdl implements <!-- RULE_COUNT -->96<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
 Each rule has a brief description and a link to its detailed documentation.
 
 For information on global configuration settings (file selection, rule enablement, etc.), see the [Global Settings Reference](global-settings.md).
@@ -56,6 +56,11 @@ The following rules are **disabled by default** because they enforce opinionated
 | [MD093](md093.md) | No formatting in headings     | A code span or emphasis in a heading is normal practice in many projects  |
 | [MD095](md095.md) | Link confusables              | Detect confusable non-ASCII characters in link destinations               |
 | [MD096](md096.md) | Table sort                    | Row order can be intentional; requires an explicitly named sort column    |
+| [MD097](md097.md) | Plain table headers           | Inline code and emphasis can be intentional in column labels              |
+| [MD098](md098.md) | Blanket disable               | Some projects deliberately allow blanket disable comments                 |
+| [MD099](md099.md) | Literal Unicode               | Projects may prefer explicit character references                         |
+| [MD100](md100.md) | Unnecessary escape            | Projects may intentionally retain escapes                                 |
+| [MD102](md102.md) | Link boundaries               | Does nothing until the project configures its boundaries                  |
 
 ### Enabling Opt-in Rules
 
@@ -236,25 +241,27 @@ Severity affects:
 
 ## HTML and Comment Rules
 
-| Rule ID           | Rule Name              | Description                                |
-| ----------------- | ---------------------- | ------------------------------------------ |
-| [MD033](md033.md) | No inline HTML         | Inline HTML                                |
-| [MD086](md086.md) | No unclosed comments   | Comment openers should have a closer       |
-| [MD087](md087.md) | Unused disable comment | Disable comments should suppress something |
-| [MD091](md091.md) | No markdown in HTML    | Markdown in an HTML block renders as text  |
-| [MD092](md092.md) | Merge conflict markers | Unresolved conflicts prevent formatting    |
+| Rule ID           | Rule Name              | Description                                 |
+| ----------------- | ---------------------- | ------------------------------------------- |
+| [MD033](md033.md) | No inline HTML         | Inline HTML                                 |
+| [MD086](md086.md) | No unclosed comments   | Comment openers should have a closer        |
+| [MD087](md087.md) | Unused disable comment | Disable comments should suppress something  |
+| [MD098](md098.md) | Blanket disable        | Disable comments should name explicit rules |
+| [MD091](md091.md) | No markdown in HTML    | Markdown in an HTML block renders as text   |
+| [MD092](md092.md) | Merge conflict markers | Unresolved conflicts prevent formatting     |
 
 ## Code Block Rules
 
-| Rule ID           | Rule Name            | Description                                         |
-| ----------------- | -------------------- | --------------------------------------------------- |
-| [MD014](md014.md) | Commands show output | Code blocks should show output when appropriate     |
-| [MD040](md040.md) | Fenced code language | Fenced code blocks should have a language specified |
-| [MD046](md046.md) | Code block style     | Code block style                                    |
-| [MD048](md048.md) | Code fence style     | Code fence style                                    |
-| [MD070](md070.md) | Nested code fence    | Nested code fences should use a longer outer fence  |
-| [MD078](md078.md) | Missing chunk labels | Executable Quarto chunks should have a label        |
-| [MD079](md079.md) | Chunk label spaces   | Quarto chunk labels must not contain whitespace     |
+| Rule ID           | Rule Name            | Description                                              |
+| ----------------- | -------------------- | -------------------------------------------------------- |
+| [MD014](md014.md) | Commands show output | Code blocks should show output when appropriate          |
+| [MD040](md040.md) | Fenced code language | Fenced code blocks should have a language specified      |
+| [MD046](md046.md) | Code block style     | Code block style                                         |
+| [MD048](md048.md) | Code fence style     | Code fence style                                         |
+| [MD070](md070.md) | Nested code fence    | Nested code fences should use a longer outer fence       |
+| [MD078](md078.md) | Missing chunk labels | Executable Quarto chunks should have a label             |
+| [MD079](md079.md) | Chunk label spaces   | Quarto chunk labels must not contain whitespace          |
+| [MD101](md101.md) | Closing fence indent | Closing code fences should be indented like their opener |
 
 ## Link and Image Rules
 
@@ -273,6 +280,7 @@ Severity affects:
 | [MD059](md059.md) | Link text              | Link text should be descriptive                       |
 | [MD062](md062.md) | Link destination space | No whitespace in link destinations                    |
 | [MD095](md095.md) | Link confusables       | Confusable non-ASCII characters in link destinations  |
+| [MD102](md102.md) | Link boundaries        | Links should not cross a configured boundary          |
 
 ## Table Rules
 
@@ -284,6 +292,7 @@ Severity affects:
 | [MD060](md060.md) | Table format        | Table formatting should be consistent          |
 | [MD075](md075.md) | Orphaned table rows | Orphaned table rows or headerless pipe content |
 | [MD096](md096.md) | Table sort          | Table rows should be sorted by a named column  |
+| [MD097](md097.md) | Plain table headers | Table header cells should use plain text       |
 
 ## Footnote Rules
 
@@ -302,13 +311,15 @@ Severity affects:
 
 ## Other Rules
 
-| Rule ID           | Rule Name              | Description                                |
-| ----------------- | ---------------------- | ------------------------------------------ |
-| [MD061](md061.md) | Forbidden terms        | Certain terms should not be used           |
-| [MD073](md073.md) | TOC validation         | Table of Contents should match headings    |
-| [MD074](md074.md) | MkDocs nav validation  | Nav entries should point to existing files |
-| [MD083](md083.md) | Mojibake               | Detect mojibake due to encoding issues     |
-| [MD094](md094.md) | Invalid encoding       | File content should be valid UTF-8         |
+| Rule ID           | Rule Name             | Description                                             |
+| ----------------- | --------------------- | ------------------------------------------------------- |
+| [MD061](md061.md) | Forbidden terms       | Certain terms should not be used                        |
+| [MD073](md073.md) | TOC validation        | Table of Contents should match headings                 |
+| [MD074](md074.md) | MkDocs nav validation | Nav entries should point to existing files              |
+| [MD083](md083.md) | Mojibake              | Detect mojibake due to encoding issues                  |
+| [MD094](md094.md) | Invalid encoding      | File content should be valid UTF-8                      |
+| [MD099](md099.md) | Literal Unicode       | Prefer visible Unicode to character references          |
+| [MD100](md100.md) | Unnecessary escape    | Flag likely redundant or unintended punctuation escapes |
 
 ## Using Rules
 

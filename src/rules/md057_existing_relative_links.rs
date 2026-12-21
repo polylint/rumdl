@@ -10,29 +10,31 @@ use crate::rule::{
 use crate::utils::frontmatter_values;
 use crate::utils::range_utils::byte_to_char_count;
 use crate::workspace_index::{
-    FileIndex, LinkOrigin, Md057LinkTarget, extract_cross_file_links, link_path_part, normalize_relative_path,
-    url_decode,
+    FileIndex, extract_cross_file_links, link_path_part, normalize_relative_path, url_decode,
 };
-use pulldown_cmark::LinkType;
 use regex::Regex;
 use std::cell::{LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
+mod link_candidates;
 mod link_resolver;
 mod md057_config;
 use crate::utils::mkdocs_config::resolve_docs_dir;
 use crate::utils::obsidian_config::resolve_attachment_folder;
 use crate::utils::project_root::project_root;
+use link_candidates::CandidateKind;
+pub(crate) use link_candidates::{contribute_link_targets, link_candidates};
 #[cfg(test)]
 use link_resolver::is_external_url;
-pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver};
+pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
 pub use md057_config::{AbsoluteLinksOption, MD057Config};
 
 thread_local! {
@@ -82,6 +84,17 @@ static DIRECTORY_LISTING_CACHE: LazyLock<DirectoryListingCache> =
 /// lookup rather than a read of the whole directory per file checked.
 fn reset_file_existence_cache() {
     FILE_EXISTENCE_CACHE.with_borrow_mut(HashMap::clear);
+}
+
+/// Starts a fresh view of the filesystem for the next link resolutions on this
+/// thread. Then they do not read what an earlier document learned. The view
+/// lasts until the returned guard is dropped.
+///
+/// MD057 `check` calls it, and so must any other rule that resolves the links
+/// of a document.
+pub(crate) fn begin_resolution_scope() -> impl Drop {
+    reset_file_existence_cache();
+    DirectoryCheck::begin()
 }
 
 /// The entry names of one directory, in the spelling the filesystem stores,
@@ -430,6 +443,9 @@ pub struct MD057ExistingRelativeLinks {
     base_path: Arc<Mutex<Option<PathBuf>>>,
     /// Configuration for the rule
     config: MD057Config,
+    /// `config.ignore_patterns`, compiled once; a pattern that does not
+    /// compile is left out.
+    ignore_patterns: Vec<Regex>,
 }
 
 impl Default for MD057ExistingRelativeLinks {
@@ -437,6 +453,7 @@ impl Default for MD057ExistingRelativeLinks {
         Self {
             base_path: Arc::new(Mutex::new(None)),
             config: MD057Config::default(),
+            ignore_patterns: Vec::new(),
         }
     }
 }
@@ -463,10 +480,36 @@ impl MD057ExistingRelativeLinks {
     }
 
     pub fn from_config_struct(config: MD057Config) -> Self {
+        Self::build(config, false)
+    }
+
+    /// The shared constructor. `values_withheld` says whether a message about
+    /// `ignore-patterns` may quote a pattern. See
+    /// [`crate::rule_config_serde::compile_config_regex`].
+    fn build(config: MD057Config, values_withheld: bool) -> Self {
+        let ignore_patterns = config
+            .ignore_patterns
+            .iter()
+            .filter_map(|pattern| {
+                crate::rule_config_serde::compile_config_regex(pattern, "MD057", "ignore-patterns", values_withheld)
+            })
+            .collect();
         Self {
             base_path: Arc::new(Mutex::new(None)),
             config,
+            ignore_patterns,
         }
+    }
+
+    /// Whether `ignore-patterns` exempts the candidate from validation.
+    fn is_ignored(&self, candidate: &link_candidates::LinkCandidate<'_>) -> bool {
+        if self.ignore_patterns.is_empty() {
+            return false;
+        }
+        let destination = candidate.destination();
+        self.ignore_patterns
+            .iter()
+            .any(|pattern| pattern.is_match(&destination))
     }
 
     /// Resolve a config-supplied path string (from `roots` or `search-paths`)
@@ -480,19 +523,6 @@ impl MD057ExistingRelativeLinks {
         }
     }
 
-    /// External destinations and gh-aw output placeholders do not name files
-    /// relative to the Markdown source.
-    #[inline]
-    fn is_non_file_destination(&self, url: &str, flavor: crate::config::MarkdownFlavor) -> bool {
-        link_resolver::is_non_file_destination(url, flavor)
-    }
-
-    /// Check if the URL is a fragment-only link (internal document link)
-    #[inline]
-    fn is_fragment_only_link(&self, url: &str) -> bool {
-        url.starts_with('#')
-    }
-
     /// Check if the URL is an absolute path (starts with /)
     /// These are typically routes for published documentation sites.
     #[inline]
@@ -504,24 +534,9 @@ impl MD057ExistingRelativeLinks {
     /// URLs like `path/to/image.png?raw=true` or `file.md#section` should check
     /// for `path/to/image.png` or `file.md` respectively.
     ///
-    /// Note: In standard URLs, query parameters (`?`) come before fragments (`#`),
-    /// so we check for `?` first. If a URL has both, only the query is stripped here
-    /// (fragments are handled separately by the regex in `contribute_to_index`).
+    /// The suffix begins at the first delimiter, even if a fragment contains `?`.
     fn strip_query_and_fragment(url: &str) -> &str {
-        // Find the first occurrence of '?' or '#', whichever comes first
-        // This handles both standard URLs (? before #) and edge cases (# before ?)
-        let query_pos = url.find('?');
-        let fragment_pos = url.find('#');
-
-        match (query_pos, fragment_pos) {
-            (Some(q), Some(f)) => {
-                // Both exist - strip at whichever comes first
-                &url[..q.min(f)]
-            }
-            (Some(q), None) => &url[..q],
-            (None, Some(f)) => &url[..f],
-            (None, None) => url,
-        }
+        url.split_once(['?', '#']).map_or(url, |(path, _)| path)
     }
 
     /// Resolve a relative link against a provided base path
@@ -576,87 +591,13 @@ impl MD057ExistingRelativeLinks {
         paths
     }
 
-    /// Record every filesystem destination this rule may validate.
-    ///
-    /// The index keeps frontmatter inputs regardless of the current rule config
-    /// because a content-matched entry can be reused by another config group.
-    fn contribute_dependency_targets(&self, ctx: &crate::lint_context::LintContext, index: &mut FileIndex) {
-        for destination in ctx.body_link_destinations() {
-            let url = destination.url;
-            if url.is_empty()
-                || (url.starts_with('`') && url.ends_with('`'))
-                || self.is_non_file_destination(url, ctx.flavor)
-                || self.is_fragment_only_link(url)
-            {
-                continue;
-            }
-            index.add_md057_link_target(Md057LinkTarget {
-                target: url.to_string(),
-                origin: LinkOrigin::Body,
-            });
-        }
-
-        for image in ctx.images() {
-            if ctx
-                .line_info(image.line)
-                .is_some_and(|info| info.in_front_matter || info.in_pymdown_block)
-                || matches!(image.link_type, LinkType::WikiLink { .. })
-                || ctx.is_in_shortcode(image.byte_offset)
-            {
-                continue;
-            }
-            let url = image.url.as_ref();
-            if url.is_empty() || self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-            index.add_md057_link_target(Md057LinkTarget {
-                target: url.to_string(),
-                origin: LinkOrigin::Body,
-            });
-        }
-
-        for reference in ctx.body_reference_definitions() {
-            let url = reference.url;
-            if url.is_empty() || self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-            index.add_md057_link_target(Md057LinkTarget {
-                target: url.to_string(),
-                origin: LinkOrigin::Body,
-            });
-        }
-
-        for link in ctx.html_comment_link_destinations() {
-            let url = link.destination.url;
-            if !self.comment_destination_is_file(url, ctx.flavor) {
-                continue;
-            }
-            index.add_md057_link_target(Md057LinkTarget {
-                target: url.to_string(),
-                origin: LinkOrigin::HtmlComment,
-            });
-        }
-
-        for link in frontmatter_values::link_destinations(ctx) {
-            let line = ctx.lines[link.line - 1].content(ctx.content);
-            let url = &line[link.range];
-            if self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-            index.add_md057_link_target(Md057LinkTarget {
-                target: url.to_string(),
-                origin: LinkOrigin::FrontMatter { field: link.field },
-            });
-        }
-    }
-
     /// The first additional search path holding a link target, as the file it
-    /// resolves to there.
+    /// resolves to there and where it was found.
     fn resolve_in_search_paths(
         decoded_path: &str,
         search_paths: &[PathBuf],
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         search_paths
             .iter()
             .find_map(|dir| Self::resolve_target(dir, &dir.join(decoded_path), policy))
@@ -666,18 +607,21 @@ impl MD057ExistingRelativeLinks {
     /// written relative to. That directory is the anchor for the spelling
     /// check: the components below it are the link author's, the ones above it
     /// belong to wherever the project happens to sit.
+    ///
+    /// The supplied document set comes first, then the disk. The result tells
+    /// which of the two holds the target.
     fn resolve_target(
         anchor: &Path,
         path: &Path,
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         if let Some(supplied) = policy.and_then(|policy| policy.resolve_supplied(path)) {
-            return Some(supplied);
+            return Some((supplied, TargetOrigin::Supplied));
         }
         if policy.is_some_and(|policy| !policy.allow_disk_fallback()) {
             return None;
         }
-        resolve_existing_target(anchor, path)
+        resolve_existing_target(anchor, path).map(|target| (target, TargetOrigin::Disk))
     }
 
     fn missing_relative_message(url: &str, policy: Option<&crate::lint_context::LinkTargetPolicy>) -> String {
@@ -688,28 +632,85 @@ impl MD057ExistingRelativeLinks {
         }
     }
 
-    /// Check if a relative link can be compacted and return the simplified form.
-    ///
-    /// Returns `None` if compact-paths is disabled, the link has no traversal,
-    /// or the link is already the shortest form.
-    /// Returns `Some(suggestion)` with the full compacted URL (including fragment/query suffix).
-    fn compact_path_suggestion(&self, url: &str, base_path: &Path) -> Option<String> {
+    /// Return the shorter URL and its source range when known. Locate the
+    /// destination only when the path can actually be shortened.
+    fn compact_path_suggestion(
+        &self,
+        url: &str,
+        base_path: &Path,
+        content: &str,
+        locate: impl FnOnce() -> Option<Range<usize>>,
+    ) -> Option<(String, Option<Range<usize>>)> {
         if !self.config.compact_paths {
             return None;
         }
 
-        // Split URL into path and suffix (fragment/query)
-        let path_end = url
-            .find('?')
-            .unwrap_or(url.len())
-            .min(url.find('#').unwrap_or(url.len()));
-        let path_part = &url[..path_end];
-        let suffix = &url[path_end..];
+        let path = Self::strip_query_and_fragment(url);
+        let suffix = &url[path.len()..];
+        if path.contains('\\') {
+            return None;
+        }
+        // Keep URL escapes in the replacement. Decoding can introduce spaces,
+        // query delimiters or fragments that change how the document reads.
+        let mut compact = compute_compact_path(base_path, path)?;
+        if path.contains('%') {
+            // An encoded separator or dot segment can change which component
+            // a parent traversal removes. Both readings must agree.
+            let target = |spelling: &str| normalize_relative_path(&base_path.join(url_decode(spelling)));
+            if target(&compact) != target(path) {
+                return None;
+            }
+        }
+        if path.ends_with('/') {
+            compact.push('/');
+        }
+        compact.push_str(suffix);
+        // A relative path can require its leading dot to avoid a URL scheme.
+        if Self::is_absolute_path(&compact) || link_resolver::is_external_url(&compact) {
+            return None;
+        }
+        let range = locate();
+        if let Some(range) = &range
+            && !Self::preserves_destination_syntax(content, range, &compact)
+        {
+            return None;
+        }
+        Some((compact, range))
+    }
 
-        // URL-decode the path portion for filesystem resolution
-        let decoded_path = url_decode(path_part);
+    /// Keep a bare destination bare. A removed directory can contain the
+    /// opening parenthesis that balances a later one. At the start of a
+    /// continuation line the shortened path can also open a Markdown block.
+    fn preserves_destination_syntax(content: &str, range: &Range<usize>, suggestion: &str) -> bool {
+        use pulldown_cmark::{Event, Parser, Tag};
 
-        compute_compact_path(base_path, &decoded_path).map(|compact| format!("{compact}{suffix}"))
+        let before = &content[..range.start];
+        let (prefix, opener) = before.strip_suffix('<').map_or((before, ""), |prefix| (prefix, "<"));
+        if !prefix.trim_end_matches([' ', '\t']).ends_with(['(', ':']) {
+            // A title or even the closing ')' and following text can complete
+            // a list marker. The whole line must still continue the paragraph.
+            let tail = &content[range.end..];
+            let rest = tail.split_once(['\r', '\n']).map_or(tail, |(line, _)| line);
+            // A lazy continuation of a quote can break even on "2) caption".
+            for start in ["x\n", "> x\n"] {
+                let probe = format!("{start}{opener}{suggestion}{rest}");
+                if !Parser::new(&probe).into_offset_iter().any(|(event, span)| {
+                    matches!(event, Event::Start(Tag::Paragraph)) && span.start < start.len() && span.end > start.len()
+                }) {
+                    return false;
+                }
+            }
+        }
+        if opener.is_empty() && suggestion.contains(['<', '(', ')']) {
+            let probe = format!("[x]({suggestion})");
+            if !Parser::new(&probe).into_offset_iter().any(|(event, span)| {
+                span == (0..probe.len())
+                    && matches!(event, Event::Start(Tag::Link { dest_url, .. }) if dest_url.as_ref() == suggestion)
+            }) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Classify a relative link that points back at the file it is written in.
@@ -746,7 +747,7 @@ impl MD057ExistingRelativeLinks {
         // First hit wins, as it does for the existence check: a target next to
         // the document is the one the link addresses, and a search path only
         // answers for a link that resolves nowhere else.
-        let resolved = std::iter::once(base_path)
+        let (resolved, _) = std::iter::once(base_path)
             .chain(search_paths.iter().map(PathBuf::as_path))
             .find_map(|dir| {
                 Self::resolve_target(dir, &Self::resolve_link_path_with_base(&decoded_path, dir), policy)
@@ -806,142 +807,392 @@ impl MD057ExistingRelativeLinks {
         }
     }
 
-    /// Report frontmatter values that read as relative destinations but point
-    /// at nothing.
+    /// Report on one link in the body.
     ///
-    /// Only existence is checked. The compact-path and self-referential
-    /// suggestions stay out of frontmatter: both rewrite a destination, and a
-    /// frontmatter value is only ever a guess at being one.
-    fn check_front_matter(
+    /// Destinations come from the parse, so a link whose text wraps onto
+    /// another line is read the same as one written on a single line. Every
+    /// report on a link points at its destination, which sits on the line
+    /// the link ends on rather than the line it starts on.
+    fn check_body_link(
         &self,
         ctx: &crate::lint_context::LintContext,
-        anchor: &LazyAnchor<'_>,
-        project_root: &Path,
-        warnings: &mut Vec<LintWarning>,
-    ) {
-        if !self.config.check_frontmatter {
-            return;
-        }
-
-        let ignored: HashSet<String> = self
-            .config
-            .ignore_frontmatter_fields
-            .iter()
-            .map(|field| field.to_lowercase())
-            .collect();
-
-        for link in frontmatter_values::link_destinations(ctx) {
-            if link.field_is_in(&ignored) {
-                continue;
-            }
-
-            let line = ctx.lines[link.line - 1].content(ctx.content);
-            let url = &line[link.range.clone()];
-
-            // A fragment belongs to MD051, which validates it against the
-            // document's own headings.
-            if self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-
-            let column = byte_to_char_count(line, link.range.start);
-            let end_column = column + url.chars().count();
-
-            if Self::is_absolute_path(url) {
-                if let Some(message) = self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
-                    warnings.push(LintWarning {
-                        rule_name: Some(self.name().to_string()),
-                        line: link.line,
-                        column,
-                        end_line: link.line,
-                        end_column,
-                        message,
-                        severity: Severity::Warning,
-                        fix: None,
-                    });
-                }
-                continue;
-            }
-
-            if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
-                continue;
-            }
-
-            warnings.push(LintWarning {
-                rule_name: Some(self.name().to_string()),
-                line: link.line,
-                column,
-                end_line: link.line,
-                end_column,
-                message: Self::missing_relative_message(url, ctx.link_target_policy()),
-                severity: Severity::Error,
-                fix: None,
-            });
-        }
-    }
-
-    /// Whether a destination written in an HTML comment names a file this
-    /// rule validates: not empty, not a rustdoc intra-doc reference, not an
-    /// external or fragment-only destination.
-    fn comment_destination_is_file(&self, url: &str, flavor: crate::config::MarkdownFlavor) -> bool {
-        if url.is_empty() || (url.starts_with('`') && url.ends_with('`')) {
-            return false;
-        }
-        !self.is_non_file_destination(url, flavor) && !self.is_fragment_only_link(url)
-    }
-
-    /// Report the inline links written in HTML comments that point at nothing.
-    ///
-    /// Only the existence and absolute-link policies apply. The compact-path
-    /// and self-referential suggestions stay out: both offer a rewrite, and the
-    /// text of a comment is never rewritten.
-    fn check_comment_links(
-        &self,
-        ctx: &crate::lint_context::LintContext,
+        destination: &crate::lint_context::BodyLinkDestination<'_>,
         anchor: &LazyAnchor<'_>,
         project_root: &Path,
         position: &mut dyn FnMut(usize) -> (usize, usize),
         warnings: &mut Vec<LintWarning>,
     ) {
-        if !self.config.html_comments {
+        let url = destination.url;
+
+        // Handle absolute paths based on config
+        if Self::is_absolute_path(url) {
+            if let Some(message) = self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
+                let (line, column) = position(destination.url_range.start);
+                warnings.push(LintWarning {
+                    rule_name: Some(self.name().to_string()),
+                    line,
+                    column,
+                    end_line: line,
+                    end_column: position(destination.url_range.end).1,
+                    message,
+                    severity: Severity::Warning,
+                    fix: None,
+                });
+            }
             return;
         }
-        for link in ctx.html_comment_link_destinations() {
-            let destination = &link.destination;
-            let url = destination.url;
-            if !self.comment_destination_is_file(url, ctx.flavor) {
-                continue;
-            }
-            let message = if Self::is_absolute_path(url) {
-                match self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
-                    Some(message) => (message, Severity::Warning),
-                    None => continue,
-                }
-            } else if Self::relative_target_exists(
-                url,
-                &anchor.base_path,
-                &anchor.search_paths,
-                ctx.link_target_policy(),
-            ) {
-                continue;
-            } else {
-                (
-                    Self::missing_relative_message(url, ctx.link_target_policy()),
-                    Severity::Error,
-                )
-            };
+
+        // The compaction and the self-link check both read the destination
+        // together with its fragment, because both rewrite the whole of it.
+        let full_url = destination.full_url();
+
+        // A link back into the current file. Reported instead of
+        // the compaction below, whose shorter path would still
+        // be a link the reader should not follow, and instead
+        // of the existence check, which this target passes.
+        if let Some(self_link) = self.self_referential_link(
+            &full_url,
+            &anchor.base_path,
+            &anchor.search_paths,
+            anchor.self_path.as_deref(),
+            ctx.link_target_policy(),
+        ) {
             let (line, column) = position(destination.url_range.start);
             warnings.push(LintWarning {
                 rule_name: Some(self.name().to_string()),
                 line,
                 column,
                 end_line: line,
-                end_column: position(destination.url_range.end).1,
-                message: message.0,
-                severity: message.1,
-                fix: None,
+                end_column: position(
+                    destination
+                        .fix_range
+                        .as_ref()
+                        .map_or(destination.url_range.end, |range| range.end),
+                )
+                .1,
+                message: Self::self_referential_message(&full_url, &self_link),
+                severity: Severity::Warning,
+                fix: match &self_link {
+                    SelfReferentialLink::Fragment(fragment) => destination
+                        .fix_range
+                        .clone()
+                        .map(|range| Fix::new(range, fragment.clone())),
+                    SelfReferentialLink::WholeFile => None,
+                },
+            });
+            return;
+        }
+
+        if let Some((suggestion, _)) = self.compact_path_suggestion(&full_url, &anchor.base_path, ctx.content, || {
+            destination.written_range()
+        }) {
+            let (line, column) = position(destination.url_range.start);
+            warnings.push(LintWarning {
+                rule_name: Some(self.name().to_string()),
+                line,
+                column,
+                end_line: line,
+                end_column: position(
+                    destination
+                        .fix_range
+                        .as_ref()
+                        .map_or(destination.url_range.end, |range| range.end),
+                )
+                .1,
+                message: format!("Relative link '{full_url}' can be simplified to '{suggestion}'"),
+                severity: Severity::Warning,
+                fix: destination.fix_range.clone().map(|r| Fix::new(r, suggestion)),
             });
         }
+
+        if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
+            return;
+        }
+
+        // File doesn't exist and no source file found
+        let (line, column) = position(destination.url_range.start);
+        warnings.push(LintWarning {
+            rule_name: Some(self.name().to_string()),
+            line,
+            column,
+            end_line: line,
+            end_column: position(destination.url_range.end).1,
+            message: Self::missing_relative_message(url, ctx.link_target_policy()),
+            severity: Severity::Error,
+            fix: None,
+        });
+    }
+
+    /// Report on one image in the body.
+    fn check_image(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        image: &link_candidates::ImageDestination<'_>,
+        anchor: &LazyAnchor<'_>,
+        project_root: &Path,
+        position: &mut dyn FnMut(usize) -> (usize, usize),
+        warnings: &mut Vec<LintWarning>,
+    ) {
+        let url = image.url;
+
+        // Handle absolute paths based on config
+        if Self::is_absolute_path(url) {
+            if let Some(message) = self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
+                warnings.push(LintWarning {
+                    rule_name: Some(self.name().to_string()),
+                    line: image.line,
+                    column: image.start_col + 1,
+                    end_line: image.line,
+                    end_column: image.start_col + 1 + url.chars().count(),
+                    message,
+                    severity: Severity::Warning,
+                    fix: None,
+                });
+            }
+            return;
+        }
+
+        // A reference image's path is written and compacted at its definition.
+        if !image.is_reference
+            && let Some((suggestion, range)) = self.compact_path_suggestion(url, &anchor.base_path, ctx.content, || {
+                image.source.and_then(|source| ctx.image_destination_range(source))
+            })
+        {
+            let (line, column, end_column) = if let Some(range) = &range {
+                let (line, column) = position(range.start);
+                (line, column, position(range.end).1)
+            } else {
+                (
+                    image.line,
+                    image.start_col + 1,
+                    image.start_col + 1 + url.chars().count(),
+                )
+            };
+            warnings.push(LintWarning {
+                rule_name: Some(self.name().to_string()),
+                line,
+                column,
+                end_line: line,
+                end_column,
+                message: format!("Relative link '{url}' can be simplified to '{suggestion}'"),
+                severity: Severity::Warning,
+                fix: range
+                    .filter(|r| &ctx.content[r.clone()] == url)
+                    .map(|r| Fix::new(r, suggestion)),
+            });
+        }
+
+        if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
+            return;
+        }
+
+        // File doesn't exist and no source file found
+        // Images already have correct position from parser
+        warnings.push(LintWarning {
+            rule_name: Some(self.name().to_string()),
+            line: image.line,
+            column: image.start_col + 1,
+            end_line: image.line,
+            end_column: image.start_col + 1 + url.chars().count(),
+            message: Self::missing_relative_message(url, ctx.link_target_policy()),
+            severity: Severity::Error,
+            fix: None,
+        });
+    }
+
+    /// Report on one reference definition in the body, such as
+    /// `[ref]: ./path.md`.
+    fn check_reference(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        definition: &crate::lint_context::BodyDefinition<'_>,
+        anchor: &LazyAnchor<'_>,
+        project_root: &Path,
+        position: &mut dyn FnMut(usize) -> (usize, usize),
+        warnings: &mut Vec<LintWarning>,
+    ) {
+        let url = definition.url;
+
+        // Where this definition's destination sits, shared by every report
+        // on it. Without a located destination a warning falls back to the
+        // definition's label. Only a destination written verbatim is
+        // rewritten: a fix derived from the decoded value would change
+        // what an escape or a character reference spells.
+        let url_range = definition.verbatim_range();
+        let (line, col) = position(
+            definition
+                .destination
+                .as_ref()
+                .map_or(definition.start, |range| range.start),
+        );
+        let end_col = col + url.chars().count();
+
+        // Handle absolute paths based on config
+        if Self::is_absolute_path(url) {
+            if let Some(message) = self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
+                warnings.push(LintWarning {
+                    rule_name: Some(self.name().to_string()),
+                    line,
+                    column: col,
+                    end_line: line,
+                    end_column: end_col,
+                    message,
+                    severity: Severity::Warning,
+                    fix: None,
+                });
+            }
+            return;
+        }
+
+        // A definition whose destination is the file holding it.
+        if let Some(self_link) = self.self_referential_link(
+            url,
+            &anchor.base_path,
+            &anchor.search_paths,
+            anchor.self_path.as_deref(),
+            ctx.link_target_policy(),
+        ) {
+            warnings.push(LintWarning {
+                rule_name: Some(self.name().to_string()),
+                line,
+                column: col,
+                end_line: line,
+                end_column: end_col,
+                message: Self::self_referential_message(url, &self_link),
+                severity: Severity::Warning,
+                fix: match (&self_link, &url_range) {
+                    (SelfReferentialLink::Fragment(fragment), Some(range)) => {
+                        Some(Fix::new(range.clone(), fragment.clone()))
+                    }
+                    _ => None,
+                },
+            });
+            return;
+        }
+
+        // Check for unnecessary path traversal (compact-paths)
+        if let Some((suggestion, _)) =
+            self.compact_path_suggestion(url, &anchor.base_path, ctx.content, || definition.destination.clone())
+        {
+            warnings.push(LintWarning {
+                rule_name: Some(self.name().to_string()),
+                line,
+                column: col,
+                end_line: line,
+                end_column: end_col,
+                message: format!("Relative link '{url}' can be simplified to '{suggestion}'"),
+                severity: Severity::Warning,
+                fix: url_range.clone().map(|r| Fix::new(r, suggestion)),
+            });
+        }
+
+        if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
+            return;
+        }
+
+        // File doesn't exist and no source file found
+        warnings.push(LintWarning {
+            rule_name: Some(self.name().to_string()),
+            line,
+            column: col,
+            end_line: line,
+            end_column: end_col,
+            message: Self::missing_relative_message(url, ctx.link_target_policy()),
+            severity: Severity::Error,
+            fix: None,
+        });
+    }
+
+    /// Report a frontmatter value that reads as a relative destination but
+    /// points at nothing.
+    ///
+    /// Only existence is checked. The compact-path and self-referential
+    /// suggestions stay out of frontmatter: both rewrite a destination, and a
+    /// frontmatter value is only ever a guess at being one.
+    fn check_front_matter_link(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        url: &str,
+        link: &frontmatter_values::FrontMatterLink,
+        anchor: &LazyAnchor<'_>,
+        project_root: &Path,
+        warnings: &mut Vec<LintWarning>,
+    ) {
+        let line = ctx.lines[link.line - 1].content(ctx.content);
+        let column = byte_to_char_count(line, link.range.start);
+        let end_column = column + url.chars().count();
+
+        if Self::is_absolute_path(url) {
+            if let Some(message) = self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
+                warnings.push(LintWarning {
+                    rule_name: Some(self.name().to_string()),
+                    line: link.line,
+                    column,
+                    end_line: link.line,
+                    end_column,
+                    message,
+                    severity: Severity::Warning,
+                    fix: None,
+                });
+            }
+            return;
+        }
+
+        if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
+            return;
+        }
+
+        warnings.push(LintWarning {
+            rule_name: Some(self.name().to_string()),
+            line: link.line,
+            column,
+            end_line: link.line,
+            end_column,
+            message: Self::missing_relative_message(url, ctx.link_target_policy()),
+            severity: Severity::Error,
+            fix: None,
+        });
+    }
+
+    /// Report an inline link written in an HTML comment that points at nothing.
+    ///
+    /// Only the existence and absolute-link policies apply. The compact-path
+    /// and self-referential suggestions stay out: both offer a rewrite, and the
+    /// text of a comment is never rewritten.
+    fn check_comment_link(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        destination: &crate::lint_context::BodyLinkDestination<'_>,
+        anchor: &LazyAnchor<'_>,
+        project_root: &Path,
+        position: &mut dyn FnMut(usize) -> (usize, usize),
+        warnings: &mut Vec<LintWarning>,
+    ) {
+        let url = destination.url;
+        let (message, severity) = if Self::is_absolute_path(url) {
+            match self.absolute_link_message(url, anchor, project_root, ctx.link_target_policy()) {
+                Some(message) => (message, Severity::Warning),
+                None => return,
+            }
+        } else if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
+            return;
+        } else {
+            (
+                Self::missing_relative_message(url, ctx.link_target_policy()),
+                Severity::Error,
+            )
+        };
+        let (line, column) = position(destination.url_range.start);
+        warnings.push(LintWarning {
+            rule_name: Some(self.name().to_string()),
+            line,
+            column,
+            end_line: line,
+            end_column: position(destination.url_range.end).1,
+            message,
+            severity,
+            fix: None,
+        });
     }
 
     /// Whether a relative destination resolves to something on disk.
@@ -954,7 +1205,8 @@ impl MD057ExistingRelativeLinks {
         Self::resolve_relative(url, base_path, search_paths, policy).is_some()
     }
 
-    /// The file or directory a relative destination resolves to.
+    /// The file or directory a relative destination resolves to, and where it
+    /// was found.
     ///
     /// The destination is stripped of its query and fragment, percent-decoded,
     /// then resolved against `base_path`, with two fallbacks: an `.html`/`.htm`
@@ -965,7 +1217,7 @@ impl MD057ExistingRelativeLinks {
         base_path: &Path,
         search_paths: &[PathBuf],
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         let decoded_path = link_path_part(url);
         let resolved_path = Self::resolve_link_path_with_base(&decoded_path, base_path);
 
@@ -1065,7 +1317,7 @@ impl MD057ExistingRelativeLinks {
         };
 
         match resolution {
-            Resolution::Found(_) => None,
+            Resolution::Found(..) => None,
             Resolution::DirectoryWithoutIndex { resolved } => Some(format!(
                 "Absolute link '{url}' resolves to directory '{}' which has no index.md",
                 resolved.display()
@@ -1119,7 +1371,7 @@ impl MD057ExistingRelativeLinks {
     }
 
     /// The target of an absolute link under the first configured root that
-    /// holds it, then under the project root.
+    /// holds it, then under the project root, and where it was found.
     ///
     /// Filesystem mode: an existing directory is a valid target, so
     /// `require_index_for_dirs = false` aligns with relative-link behavior. (#632)
@@ -1128,7 +1380,7 @@ impl MD057ExistingRelativeLinks {
         roots: &[String],
         project_root: &Path,
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         let decoded = Self::prepare_absolute_url(url);
         roots
             .iter()
@@ -1136,7 +1388,7 @@ impl MD057ExistingRelativeLinks {
             .chain(std::iter::once(project_root.to_path_buf()))
             .find_map(
                 |root| match Self::resolve_under_root_with_opts(&root, &decoded, false, policy) {
-                    Resolution::Found(target) => Some(target),
+                    Resolution::Found(target, origin) => Some((target, origin)),
                     _ => None,
                 },
             )
@@ -1201,24 +1453,24 @@ impl MD057ExistingRelativeLinks {
 
         if resolved.is_dir() && exists_exact_case(root_path, &resolved) {
             if !require_index_for_dirs {
-                return Resolution::Found(resolved);
+                return Resolution::Found(resolved, TargetOrigin::Disk);
             }
             let index = resolved.join("index.md");
             return if exists_exact_case(root_path, &index) {
-                Resolution::Found(index)
+                Resolution::Found(index, TargetOrigin::Disk)
             } else {
                 Resolution::DirectoryWithoutIndex { resolved }
             };
         }
 
         if let Some(target) = resolve_existing_target(root_path, &resolved) {
-            return Resolution::Found(target);
+            return Resolution::Found(target, TargetOrigin::Disk);
         }
 
         // For .html/.htm links, accept a matching markdown source in the same
         // directory: supports doc sites that compile .md to .html.
         if let Some(source) = html_markdown_sources(&resolved).find(|source| exists_exact_case(root_path, source)) {
-            return Resolution::Found(source);
+            return Resolution::Found(source, TargetOrigin::Disk);
         }
 
         Resolution::NotFound { resolved }
@@ -1237,14 +1489,14 @@ impl MD057ExistingRelativeLinks {
         let Some(supplied) = policy.resolve_supplied(resolved) else {
             return html_markdown_sources(resolved)
                 .find(|source| policy.contains(source))
-                .map(Resolution::Found);
+                .map(|source| Resolution::Found(source, TargetOrigin::Supplied));
         };
         if policy.contains(&supplied) || !require_index_for_dirs {
-            return Some(Resolution::Found(supplied));
+            return Some(Resolution::Found(supplied, TargetOrigin::Supplied));
         }
         let index = supplied.join("index.md");
         if policy.contains(&index) {
-            Some(Resolution::Found(index))
+            Some(Resolution::Found(index, TargetOrigin::Supplied))
         } else if policy.allow_disk_fallback() {
             None
         } else {
@@ -1265,7 +1517,7 @@ impl MD057ExistingRelativeLinks {
     /// The caller supplies path inputs from a content-matched workspace-index
     /// entry. Resolution stays here so cache validation follows the same config,
     /// project-root, search-path, and flavor rules as `check`.
-    pub fn cache_dependency_fingerprint(
+    fn link_target_fingerprint(
         &self,
         source_file: &Path,
         flavor: crate::config::MarkdownFlavor,
@@ -1283,19 +1535,10 @@ impl MD057ExistingRelativeLinks {
         // document whose targets are all absolute never touches the filesystem
         // to resolve it.
         let anchor = LazyCell::new(|| self.document_anchor(flavor, Some(source_file), explicit_base, &project_root));
-        let ignored_frontmatter_fields: HashSet<String> = self
-            .config
-            .ignore_frontmatter_fields
-            .iter()
-            .map(|field| field.to_lowercase())
-            .collect();
 
         for dependency in &file_index.md057_link_targets {
-            if let LinkOrigin::FrontMatter { field } = &dependency.origin
-                && (!self.config.check_frontmatter
-                    || field
-                        .as_ref()
-                        .is_some_and(|field| ignored_frontmatter_fields.contains(field)))
+            if let crate::workspace_index::LinkOrigin::FrontMatter { field } = &dependency.origin
+                && !self.config.admits_frontmatter_field(field.as_deref())
             {
                 continue;
             }
@@ -1304,10 +1547,10 @@ impl MD057ExistingRelativeLinks {
             // in the configuration: an inline directive can enable it for this
             // one file, after the cache key was formed. A configuration-level
             // toggle is already covered by the config hash.
-            let from_comment = matches!(dependency.origin, LinkOrigin::HtmlComment);
+            let from_comment = matches!(dependency.origin, crate::workspace_index::LinkOrigin::HtmlComment);
 
             let url = dependency.target.as_str();
-            if self.is_non_file_destination(url, flavor) || self.is_fragment_only_link(url) {
+            if !link_candidates::names_file(url, flavor) {
                 continue;
             }
 
@@ -1523,9 +1766,10 @@ impl MD057ExistingRelativeLinks {
 
 /// Outcome of trying to resolve an absolute link under a single root directory.
 /// Carries the resolved path on the failure variants so callers can build
-/// specific error messages without recomputing it.
+/// specific error messages without recomputing it. A found target also carries
+/// where it was found.
 enum Resolution {
-    Found(PathBuf),
+    Found(PathBuf, TargetOrigin),
     DirectoryWithoutIndex { resolved: PathBuf },
     NotFound { resolved: PathBuf },
 }
@@ -1568,9 +1812,7 @@ impl Rule for MD057ExistingRelativeLinks {
             return Ok(Vec::new());
         }
 
-        // Reset the filesystem caches for a fresh run
-        reset_file_existence_cache();
-        let _directory_check = DirectoryCheck::begin();
+        let _resolution_scope = begin_resolution_scope();
 
         let mut warnings = Vec::new();
 
@@ -1599,336 +1841,35 @@ impl Rule for MD057ExistingRelativeLinks {
         let mut positions = SourcePositions::new(content, &ctx.lines);
         let mut position = |offset| Self::diagnostic_position(ctx, &mut positions, offset);
 
-        // Destinations come from the parse, so a link whose text wraps onto
-        // another line is read the same as one written on a single line. Every
-        // report on a link points at its destination, which sits on the line
-        // the link ends on rather than the line it starts on.
-        for destination in ctx.body_link_destinations() {
-            let url = destination.url;
-
-            // Skip empty URLs
-            if url.is_empty() {
+        for candidate in link_candidates(ctx) {
+            if !self.config.admits(&candidate) || self.is_ignored(&candidate) {
                 continue;
             }
-
-            // Skip rustdoc intra-doc links (backtick-wrapped URLs)
-            // These are Rust API references, not file paths
-            // Example: [`f32::is_subnormal`], [`Vec::push`]
-            if url.starts_with('`') && url.ends_with('`') {
-                continue;
-            }
-
-            // Skip external URLs and fragment-only links
-            if self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-
-            // Handle absolute paths based on config
-            if Self::is_absolute_path(url) {
-                if let Some(message) = self.absolute_link_message(url, &anchor, &project_root, ctx.link_target_policy())
-                {
-                    let (line, column) = position(destination.url_range.start);
-                    warnings.push(LintWarning {
-                        rule_name: Some(self.name().to_string()),
-                        line,
-                        column,
-                        end_line: line,
-                        end_column: position(destination.url_range.end).1,
-                        message,
-                        severity: Severity::Warning,
-                        fix: None,
-                    });
+            match candidate.kind {
+                CandidateKind::Body(destination) => {
+                    self.check_body_link(ctx, &destination, &anchor, &project_root, &mut position, &mut warnings);
                 }
-                continue;
-            }
-
-            // The compaction and the self-link check both read the destination
-            // together with its fragment, because both rewrite the whole of it.
-            let full_url = destination.full_url();
-
-            // A link back into the current file. Reported instead of
-            // the compaction below, whose shorter path would still
-            // be a link the reader should not follow, and instead
-            // of the existence check, which this target passes.
-            if let Some(self_link) = self.self_referential_link(
-                &full_url,
-                &anchor.base_path,
-                &anchor.search_paths,
-                anchor.self_path.as_deref(),
-                ctx.link_target_policy(),
-            ) {
-                let (line, column) = position(destination.url_range.start);
-                warnings.push(LintWarning {
-                    rule_name: Some(self.name().to_string()),
-                    line,
-                    column,
-                    end_line: line,
-                    end_column: position(
-                        destination
-                            .fix_range
-                            .as_ref()
-                            .map_or(destination.url_range.end, |range| range.end),
-                    )
-                    .1,
-                    message: Self::self_referential_message(&full_url, &self_link),
-                    severity: Severity::Warning,
-                    fix: match &self_link {
-                        SelfReferentialLink::Fragment(fragment) => destination
-                            .fix_range
-                            .clone()
-                            .map(|range| Fix::new(range, fragment.clone())),
-                        SelfReferentialLink::WholeFile => None,
-                    },
-                });
-                continue;
-            }
-
-            if let Some(suggestion) = self.compact_path_suggestion(&full_url, &anchor.base_path) {
-                let (line, column) = position(destination.url_range.start);
-                warnings.push(LintWarning {
-                    rule_name: Some(self.name().to_string()),
-                    line,
-                    column,
-                    end_line: line,
-                    end_column: position(
-                        destination
-                            .fix_range
-                            .as_ref()
-                            .map_or(destination.url_range.end, |range| range.end),
-                    )
-                    .1,
-                    message: format!("Relative link '{full_url}' can be simplified to '{suggestion}'"),
-                    severity: Severity::Warning,
-                    fix: destination.fix_range.clone().map(|range| Fix::new(range, suggestion)),
-                });
-            }
-
-            if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
-                continue;
-            }
-
-            // File doesn't exist and no source file found
-            let (line, column) = position(destination.url_range.start);
-            warnings.push(LintWarning {
-                rule_name: Some(self.name().to_string()),
-                line,
-                column,
-                end_line: line,
-                end_column: position(destination.url_range.end).1,
-                message: Self::missing_relative_message(url, ctx.link_target_policy()),
-                severity: Severity::Error,
-                fix: None,
-            });
-        }
-
-        // Also process images - they have URLs already parsed
-        for image in ctx.images() {
-            // Skip images inside PyMdown blocks (MkDocs flavor)
-            if ctx
-                .line_info(image.line)
-                .is_some_and(|info| info.in_front_matter || info.in_pymdown_block)
-            {
-                continue;
-            }
-
-            // A wiki embed names a vault entry, not a path relative to this
-            // file: `![[diagram.png]]` resolves wherever the attachment lives.
-            // The links loop already leaves `[[diagram.png]]` alone.
-            if matches!(image.link_type, LinkType::WikiLink { .. }) {
-                continue;
-            }
-
-            // Image syntax inside a template shortcode tag is a parameter the
-            // template resolves, not a path relative to this file.
-            if ctx.is_in_shortcode(image.byte_offset) {
-                continue;
-            }
-
-            let url = image.url.as_ref();
-
-            // Skip empty URLs
-            if url.is_empty() {
-                continue;
-            }
-
-            // Skip external URLs and fragment-only links
-            if self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-
-            // Handle absolute paths based on config
-            if Self::is_absolute_path(url) {
-                if let Some(message) = self.absolute_link_message(url, &anchor, &project_root, ctx.link_target_policy())
-                {
-                    warnings.push(LintWarning {
-                        rule_name: Some(self.name().to_string()),
-                        line: image.line,
-                        column: image.start_col + 1,
-                        end_line: image.line,
-                        end_column: image.start_col + 1 + url.chars().count(),
-                        message,
-                        severity: Severity::Warning,
-                        fix: None,
-                    });
+                CandidateKind::Image(image) => {
+                    self.check_image(ctx, &image, &anchor, &project_root, &mut position, &mut warnings);
                 }
-                continue;
-            }
-
-            // Check for unnecessary path traversal (compact-paths)
-            if let Some(suggestion) = self.compact_path_suggestion(url, &anchor.base_path) {
-                // Find the URL position within the image syntax using document byte offsets.
-                // Search from image.byte_offset (the `!` character) to locate the URL string.
-                let fix = content[image.byte_offset..image.byte_end].find(url).map(|url_offset| {
-                    let fix_byte_start = image.byte_offset + url_offset;
-                    let fix_byte_end = fix_byte_start + url.len();
-                    Fix::new(fix_byte_start..fix_byte_end, suggestion.clone())
-                });
-
-                let image_line = ctx.raw_lines().get(image.line - 1).copied().unwrap_or("");
-                let img_line_start_byte = ctx.line_start_byte(image.line).unwrap_or(0);
-                // The fix range is a document byte offset; the displayed column is
-                // the corresponding character offset within the line.
-                let url_col = fix.as_ref().map_or(image.start_col + 1, |f| {
-                    byte_to_char_count(image_line, f.range.start - img_line_start_byte)
-                });
-                warnings.push(LintWarning {
-                    rule_name: Some(self.name().to_string()),
-                    line: image.line,
-                    column: url_col,
-                    end_line: image.line,
-                    end_column: url_col + url.chars().count(),
-                    message: format!("Relative link '{url}' can be simplified to '{suggestion}'"),
-                    severity: Severity::Warning,
-                    fix,
-                });
-            }
-
-            if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
-                continue;
-            }
-
-            // File doesn't exist and no source file found
-            // Images already have correct position from parser
-            warnings.push(LintWarning {
-                rule_name: Some(self.name().to_string()),
-                line: image.line,
-                column: image.start_col + 1,
-                end_line: image.line,
-                end_column: image.start_col + 1 + url.chars().count(),
-                message: Self::missing_relative_message(url, ctx.link_target_policy()),
-                severity: Severity::Error,
-                fix: None,
-            });
-        }
-
-        // Also process reference definitions: [ref]: ./path.md
-        // Only the definitions the parser reads, with their destinations as it
-        // decodes them: text after a paragraph line, indented as code, or under
-        // a label defined earlier defines nothing.
-        for definition in ctx.body_reference_definitions() {
-            let url = definition.url;
-
-            // Skip empty URLs
-            if url.is_empty() {
-                continue;
-            }
-
-            // Skip external URLs and fragment-only links
-            if self.is_non_file_destination(url, ctx.flavor) || self.is_fragment_only_link(url) {
-                continue;
-            }
-
-            // Where this definition's destination sits, shared by every report
-            // on it. Without a located destination a warning falls back to the
-            // definition's label. Only a destination written verbatim is
-            // rewritten: a fix derived from the decoded value would change
-            // what an escape or a character reference spells.
-            let url_range = definition.verbatim_range();
-            let (line, col) = position(
-                definition
-                    .destination
-                    .as_ref()
-                    .map_or(definition.start, |range| range.start),
-            );
-            let end_col = col + url.chars().count();
-
-            // Handle absolute paths based on config
-            if Self::is_absolute_path(url) {
-                if let Some(message) = self.absolute_link_message(url, &anchor, &project_root, ctx.link_target_policy())
-                {
-                    warnings.push(LintWarning {
-                        rule_name: Some(self.name().to_string()),
-                        line,
-                        column: col,
-                        end_line: line,
-                        end_column: end_col,
-                        message,
-                        severity: Severity::Warning,
-                        fix: None,
-                    });
+                CandidateKind::Reference(definition) => {
+                    self.check_reference(ctx, &definition, &anchor, &project_root, &mut position, &mut warnings);
                 }
-                continue;
+                CandidateKind::HtmlComment(link) => {
+                    self.check_comment_link(
+                        ctx,
+                        &link.destination,
+                        &anchor,
+                        &project_root,
+                        &mut position,
+                        &mut warnings,
+                    );
+                }
+                CandidateKind::FrontMatter(link) => {
+                    self.check_front_matter_link(ctx, candidate.url, &link, &anchor, &project_root, &mut warnings);
+                }
             }
-
-            // A definition whose destination is the file holding it.
-            if let Some(self_link) = self.self_referential_link(
-                url,
-                &anchor.base_path,
-                &anchor.search_paths,
-                anchor.self_path.as_deref(),
-                ctx.link_target_policy(),
-            ) {
-                warnings.push(LintWarning {
-                    rule_name: Some(self.name().to_string()),
-                    line,
-                    column: col,
-                    end_line: line,
-                    end_column: end_col,
-                    message: Self::self_referential_message(url, &self_link),
-                    severity: Severity::Warning,
-                    fix: match (&self_link, &url_range) {
-                        (SelfReferentialLink::Fragment(fragment), Some(range)) => {
-                            Some(Fix::new(range.clone(), fragment.clone()))
-                        }
-                        _ => None,
-                    },
-                });
-                continue;
-            }
-
-            // Check for unnecessary path traversal (compact-paths)
-            if let Some(suggestion) = self.compact_path_suggestion(url, &anchor.base_path) {
-                warnings.push(LintWarning {
-                    rule_name: Some(self.name().to_string()),
-                    line,
-                    column: col,
-                    end_line: line,
-                    end_column: end_col,
-                    message: format!("Relative link '{url}' can be simplified to '{suggestion}'"),
-                    severity: Severity::Warning,
-                    fix: url_range.clone().map(|range| Fix::new(range, suggestion)),
-                });
-            }
-
-            if Self::relative_target_exists(url, &anchor.base_path, &anchor.search_paths, ctx.link_target_policy()) {
-                continue;
-            }
-
-            // File doesn't exist and no source file found
-            warnings.push(LintWarning {
-                rule_name: Some(self.name().to_string()),
-                line,
-                column: col,
-                end_line: line,
-                end_column: end_col,
-                message: Self::missing_relative_message(url, ctx.link_target_policy()),
-                severity: Severity::Error,
-                fix: None,
-            });
         }
-
-        self.check_comment_links(ctx, &anchor, &project_root, &mut position, &mut warnings);
-        self.check_front_matter(ctx, &anchor, &project_root, &mut warnings);
 
         Ok(warnings)
     }
@@ -1990,7 +1931,22 @@ impl Rule for MD057ExistingRelativeLinks {
         // The flavor is deliberately not captured here: Obsidian attachment-folder
         // detection reads `ctx.flavor`, which resolves per file, so a rule built
         // once for a workspace still honors a per-file flavor override.
-        Box::new(Self::from_config_struct(rule_config))
+        Box::new(Self::build(rule_config, config.withheld_rule_values.contains("MD057")))
+    }
+
+    #[cfg(feature = "blake3")]
+    fn cache_dependency_fingerprint(
+        &self,
+        source_file: &Path,
+        flavor: crate::config::MarkdownFlavor,
+        file_index: Option<&FileIndex>,
+    ) -> crate::rule::CacheDependency {
+        match file_index {
+            Some(file_index) => {
+                crate::rule::CacheDependency::Fingerprint(self.link_target_fingerprint(source_file, flavor, file_index))
+            }
+            None => crate::rule::CacheDependency::Unavailable,
+        }
     }
 
     fn cross_file_scope(&self) -> CrossFileScope {
@@ -1998,7 +1954,7 @@ impl Rule for MD057ExistingRelativeLinks {
     }
 
     fn contribute_to_index(&self, ctx: &crate::lint_context::LintContext, index: &mut FileIndex) {
-        self.contribute_dependency_targets(ctx, index);
+        contribute_link_targets(ctx, index);
 
         // Use the shared utility for cross-file link extraction
         // This ensures consistent position tracking between CLI and LSP
@@ -2040,11 +1996,18 @@ fn shortest_relative_path(from_dir: &Path, to_path: &Path) -> PathBuf {
     let from_components: Vec<_> = from_dir.components().collect();
     let to_components: Vec<_> = to_path.components().collect();
 
-    // Find common prefix length
+    // The source is a filesystem path. A component of the destination can
+    // name the same directory using URL escapes. Keep the written spelling
+    // of the remaining components for the replacement.
     let common_len = from_components
         .iter()
         .zip(to_components.iter())
-        .take_while(|(a, b)| a == b)
+        .take_while(|(a, b)| {
+            a == b
+                || b.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.contains('%') && a.as_os_str() == OsStr::new(&url_decode(s)))
+        })
         .count();
 
     let mut result = PathBuf::new();
@@ -4562,7 +4525,7 @@ See the [docs][ref].
         reset_file_existence_cache();
         let before = ANCHOR_RESOLUTIONS.with(std::cell::Cell::get);
         let fingerprint =
-            rule.cache_dependency_fingerprint(&source_file, crate::config::MarkdownFlavor::Standard, &file_index);
+            rule.link_target_fingerprint(&source_file, crate::config::MarkdownFlavor::Standard, &file_index);
         (fingerprint, ANCHOR_RESOLUTIONS.with(std::cell::Cell::get) - before)
     }
 
@@ -4585,6 +4548,48 @@ See the [docs][ref].
         std::fs::write(temp_dir.path().join("there.md"), "# There\n").unwrap();
         let (present, _) = fingerprint_anchor_resolutions(temp_dir.path(), content);
         assert_ne!(missing, present, "creating a link target must change the fingerprint");
+    }
+
+    #[cfg(feature = "blake3")]
+    #[test]
+    fn the_rule_trait_gives_the_md057_dependency_fingerprint_unchanged() {
+        use crate::rule::CacheDependency;
+
+        let temp_dir = tempdir().unwrap();
+        let source_file = temp_dir.path().join("doc.md");
+        let content = "[a](there.md) [b](missing.md)\n";
+        std::fs::write(&source_file, content).unwrap();
+        std::fs::write(temp_dir.path().join("there.md"), "# There\n").unwrap();
+        let rule = MD057ExistingRelativeLinks::default();
+        let ctx = crate::lint_context::LintContext::new(
+            content,
+            crate::config::MarkdownFlavor::Standard,
+            Some(source_file.clone()),
+        );
+        let mut file_index = FileIndex::new();
+        rule.contribute_to_index(&ctx, &mut file_index);
+        let flavor = crate::config::MarkdownFlavor::Standard;
+        let link_target_fingerprint = rule.link_target_fingerprint(&source_file, flavor, &file_index);
+
+        assert_eq!(
+            rule.cache_dependency_fingerprint(&source_file, flavor, Some(&file_index)),
+            CacheDependency::Fingerprint(link_target_fingerprint)
+        );
+        assert_eq!(
+            rule.cache_dependency_fingerprint(&source_file, flavor, None),
+            CacheDependency::Unavailable,
+            "without the content-matched index entry the dependencies cannot be observed"
+        );
+    }
+
+    #[test]
+    fn a_rule_without_file_dependencies_needs_no_dependency_fingerprint() {
+        let rule = crate::rules::MD001HeadingIncrement::default();
+
+        assert_eq!(
+            rule.cache_dependency_fingerprint(Path::new("doc.md"), crate::config::MarkdownFlavor::Standard, None),
+            crate::rule::CacheDependency::NotRequired
+        );
     }
 
     // --- Bug #631: duplicate warnings for broken relative links ---
@@ -5576,6 +5581,36 @@ mod destination_boundary_tests {
         assert_eq!(result[0].column, 1);
     }
 
+    #[test]
+    fn path_compaction_requires_a_complete_image_span() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("sub");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("present.png"), "x").unwrap();
+        let content = "[[a ![x|y](../sub/present.png)]]\n\n![ok](../sub/present.png)\n";
+        let config = MD057Config {
+            compact_paths: true,
+            ..Default::default()
+        };
+        let warnings = check_as_file(&dir, "test.md", content, config);
+        assert_eq!(warnings.len(), 2);
+        let clipped = warnings.iter().find(|w| w.line == 1).unwrap();
+        let complete = warnings.iter().find(|w| w.line == 3).unwrap();
+        assert!(clipped.fix.is_none());
+        assert_eq!(complete.fix.as_ref().unwrap().replacement, "present.png");
+    }
+
+    #[test]
+    fn wiki_separator_in_an_image_preserves_the_destination_check() {
+        let temp_dir = tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("exists.png"), "x").unwrap();
+        let content = "[[a ![x|y](missing.png)]]\n\n[[b ![x|y](exists.png)]]\n";
+        let warnings = check_as_file(temp_dir.path(), "test.md", content, MD057Config::default());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 1);
+        assert_eq!(warnings[0].message, "Relative link 'missing.png' does not exist");
+    }
+
     /// The third control. An image used as a link's text leaves the link
     /// itself outside the image, so the link's own destination is still read.
     #[test]
@@ -6314,5 +6349,129 @@ mod cached_position_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ignore_patterns_tests {
+    use super::self_referential_links_tests::check_as_file;
+    use super::*;
+    use tempfile::tempdir;
+
+    fn with_ignore_patterns(patterns: &[&str]) -> MD057Config {
+        MD057Config {
+            ignore_patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    const TABLEAU: &str = r"^\$(site|ref):";
+
+    #[test]
+    fn ignore_patterns_skip_matching_inline_links_images_and_definitions() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a]($site:posts/index.html)\n\n[b]($ref:2024-01-20-second-post.md#top)\n\n![c]($site:img/x.png)\n\n[d][ref]\n\n[ref]: $ref:other.md\n";
+
+        let without = check_as_file(temp_dir.path(), "test.md", content, MD057Config::default());
+        assert_eq!(
+            without.len(),
+            4,
+            "Every destination is missing by default. Got: {without:?}"
+        );
+
+        let with = check_as_file(temp_dir.path(), "test.md", content, with_ignore_patterns(&[TABLEAU]));
+        assert!(with.is_empty(), "Matching destinations are skipped. Got: {with:?}");
+    }
+
+    #[test]
+    fn ignore_patterns_still_report_non_matching_links() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a]($site:posts/index.html)\n\n[b](missing.md)\n\n[c]($other:x.md)\n";
+        let result = check_as_file(temp_dir.path(), "test.md", content, with_ignore_patterns(&[TABLEAU]));
+
+        assert_eq!(result.len(), 2, "Only the non-matching links remain. Got: {result:?}");
+        assert!(result[0].message.contains("missing.md"));
+        assert!(result[1].message.contains("$other:x.md"));
+    }
+
+    #[test]
+    fn ignore_patterns_match_the_destination_with_its_fragment_and_query() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a](gone.md#section)\n\n[b](gone.md?raw=true)\n";
+
+        let fragment = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&[r"\.md#section$"]),
+        );
+        assert_eq!(fragment.len(), 1, "Only the fragment link matches. Got: {fragment:?}");
+        assert!(fragment[0].message.contains("gone.md?raw=true"));
+
+        let query = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&[r"\?raw=true$"]),
+        );
+        assert_eq!(query.len(), 1, "Only the query link matches. Got: {query:?}");
+    }
+
+    #[test]
+    fn ignore_patterns_match_before_percent_decoding() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a](my%20file.md)\n";
+
+        let encoded = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&["my%20file"]),
+        );
+        assert!(encoded.is_empty(), "The written form matches. Got: {encoded:?}");
+
+        let decoded = check_as_file(temp_dir.path(), "test.md", content, with_ignore_patterns(&["my file"]));
+        assert_eq!(decoded.len(), 1, "The decoded form does not. Got: {decoded:?}");
+    }
+
+    #[test]
+    fn ignore_patterns_apply_to_frontmatter_and_html_comment_links() {
+        let temp_dir = tempdir().unwrap();
+        let content =
+            "---\ntemplate: ./$ref:a.md\nother: ./gone.md\n---\n\n<!-- [x](./$ref:b.md) [y](./gone2.md) -->\n";
+        let config = MD057Config {
+            check_frontmatter: true,
+            html_comments: true,
+            ignore_patterns: vec![r"\$ref:".to_string()],
+            ..Default::default()
+        };
+        let result = check_as_file(temp_dir.path(), "test.md", content, config);
+
+        assert_eq!(result.len(), 2, "Only the non-matching ones remain. Got: {result:?}");
+        let messages: Vec<&str> = result.iter().map(|w| w.message.as_str()).collect();
+        assert!(messages.iter().any(|m| m.contains("./gone.md")), "Got: {messages:?}");
+        assert!(messages.iter().any(|m| m.contains("./gone2.md")), "Got: {messages:?}");
+    }
+
+    #[test]
+    fn an_invalid_ignore_pattern_is_skipped_and_valid_ones_still_apply() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a]($site:x.md)\n\n[b](missing.md)\n";
+        let result = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&["[", TABLEAU]),
+        );
+
+        assert_eq!(result.len(), 1, "The invalid pattern hides nothing. Got: {result:?}");
+        assert!(result[0].message.contains("missing.md"));
+    }
+
+    #[test]
+    fn ignore_patterns_is_read_from_config() {
+        let config: MD057Config = toml::from_str(r"ignore-patterns = ['^\$ref:']").unwrap();
+        assert_eq!(config.ignore_patterns, vec![r"^\$ref:".to_string()]);
+        assert!(MD057Config::default().ignore_patterns.is_empty());
     }
 }

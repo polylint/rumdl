@@ -19,8 +19,11 @@ static SHORTCUT_REFERENCE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r
 static REFERENCE_DEFINITION_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\[((?:[^\]\\]|\\.)+)\]:\s+(.+)$").unwrap());
 
-// Multi-line reference definition continuation pattern
-static CONTINUATION_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+(.+)$").unwrap());
+// A definition whose destination is on the next line (CommonMark section 4.7),
+// as emitted by Prettier and markdownlint. The context parses these as
+// reference definitions, so the shortcut-reference scan must skip them too.
+static LABEL_ONLY_DEFINITION_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\[((?:[^\]\\]|\\.)+)\]:[ \t]*$").unwrap());
 
 /// Configuration for MD053 rule
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
@@ -187,6 +190,52 @@ impl MD053LinkImageReferenceDefinitions {
         reference.replace('\\', "")
     }
 
+    /// Whether the flavor reads the bracket text that `before` ends with as the
+    /// text of a reference whose label follows. Python-Markdown (MkDocs) allows
+    /// one whitespace character as Python's `\s` matches it, a tab that expands to
+    /// one space, or a line break between the brackets; kramdown any spaces and tabs and at most one line break. After a
+    /// line break any container prefix of quote markers and indentation is
+    /// allowed, more than either parser removes, so a definition is never
+    /// reported unused when it is used.
+    fn follows_a_bracket(before: &str, flavor: crate::config::MarkdownFlavor) -> bool {
+        use crate::config::MarkdownFlavor;
+        let kramdown = match flavor {
+            MarkdownFlavor::MkDocs => false,
+            MarkdownFlavor::Kramdown => true,
+            _ => return false,
+        };
+        // Ruby's `\s` without the line feed.
+        const RUBY_SPACE: [char; 5] = [' ', '\t', '\u{b}', '\u{c}', '\r'];
+        let next_line = if kramdown {
+            before.trim_end_matches(|c| RUBY_SPACE.contains(&c) || c == '>')
+        } else {
+            before.trim_end_matches([' ', '\t', '>'])
+        };
+        if let Some(line) = next_line.strip_suffix('\n') {
+            let line = if kramdown {
+                line.trim_end_matches(RUBY_SPACE)
+            } else {
+                line.strip_suffix('\r').unwrap_or(line)
+            };
+            return line.ends_with(']');
+        }
+        if kramdown {
+            return before.trim_end_matches(RUBY_SPACE).ends_with(']');
+        }
+        // Python's `\s` also matches the separators U+001C to U+001F.
+        let python_space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
+        if let Some(space) = before.chars().next_back().filter(|&c| c != '\t' && python_space(c)) {
+            return before[..before.len() - space.len_utf8()].ends_with(']');
+        }
+        let Some(text) = before.strip_suffix('\t').filter(|text| text.ends_with(']')) else {
+            return false;
+        };
+        // A tab stops at a multiple of four, so the column modulo four counts only
+        // the characters since the last tab or line start.
+        let since_stop = text.rsplit(['\t', '\n']).next().unwrap_or(text);
+        since_stop.chars().count() % 4 == 3
+    }
+
     /// Match reference labels using Unicode case folding and collapsed label
     /// whitespace, while retaining this rule's existing escape handling.
     fn normalize_reference(reference: &str) -> String {
@@ -273,43 +322,6 @@ impl MD053LinkImageReferenceDefinitions {
                 .push((ref_def.line - 1, ref_def.line - 1)); // Convert to 0-indexed
         }
 
-        // Handle multi-line definitions by tracking the last definition seen
-        let lines = &ctx.lines;
-        let mut last_def_line: Option<usize> = None;
-        let mut last_def_id: Option<String> = None;
-
-        for (i, line_info) in lines.iter().enumerate() {
-            if line_info.in_code_block || line_info.in_front_matter {
-                last_def_line = None;
-                last_def_id = None;
-                continue;
-            }
-
-            let line = line_info.content(ctx.content);
-
-            if let Some(caps) = REFERENCE_DEFINITION_REGEX.captures(line) {
-                // Track this definition for potential continuation
-                let ref_id = caps.get(1).unwrap().as_str().trim();
-                let normalized_id = Self::normalize_reference(ref_id);
-                last_def_line = Some(i);
-                last_def_id = Some(normalized_id);
-            } else if let Some(def_start) = last_def_line
-                && let Some(ref def_id) = last_def_id
-                && CONTINUATION_REGEX.is_match(line)
-            {
-                // Extend the definition's end line
-                if let Some(ranges) = definitions.get_mut(def_id.as_str())
-                    && let Some(last_range) = ranges.last_mut()
-                    && last_range.0 == def_start
-                {
-                    last_range.1 = i;
-                }
-            } else {
-                // Non-continuation, non-definition line resets tracking
-                last_def_line = None;
-                last_def_id = None;
-            }
-        }
         definitions
     }
 
@@ -325,6 +337,7 @@ impl MD053LinkImageReferenceDefinitions {
             if link.is_reference
                 && let Some(ref_id) = &link.reference_id
                 && !ctx.line_info(link.line).is_some_and(|info| info.in_code_block)
+                && !ctx.is_in_reference_def(link.byte_offset)
             {
                 usages.insert(Self::normalize_reference(ref_id));
             }
@@ -335,8 +348,17 @@ impl MD053LinkImageReferenceDefinitions {
             if image.is_reference
                 && let Some(ref_id) = &image.reference_id
                 && !ctx.line_info(image.line).is_some_and(|info| info.in_code_block)
+                && !ctx.is_in_reference_def(image.byte_offset)
             {
                 usages.insert(Self::normalize_reference(ref_id));
+            }
+        }
+
+        for label in &ctx.clipped_labels {
+            if let Some(id) = &label.reference_id
+                && !ctx.is_in_reference_def(label.span.start)
+            {
+                usages.insert(Self::normalize_reference(id));
             }
         }
 
@@ -359,12 +381,36 @@ impl MD053LinkImageReferenceDefinitions {
             .collect();
         span_ranges.sort_unstable_by_key(|&(start, _)| start);
 
+        // Starts of inline links the parser recorded: `[text](dest)` is a link
+        // with its own destination, so its bracket text is no shortcut usage.
+        // Inside MkDocs containers the recorded links include a regex reading
+        // of text the parser took for code, which confirms nothing. Python-Markdown
+        // and kramdown read `[text] [label](dest)`, with whitespace before the
+        // second bracket, as a reference to `label`.
+        let inline_link_starts: HashSet<usize> = ctx
+            .links()
+            .iter()
+            .filter(|link| {
+                !link.is_reference
+                    && link.link_type == pulldown_cmark::LinkType::Inline
+                    && !ctx
+                        .line_info(link.line)
+                        .is_some_and(crate::lint_context::types::LineInfo::in_mkdocs_container)
+                    && !Self::follows_a_bracket(&ctx.content[..link.byte_offset], ctx.flavor)
+            })
+            .map(|link| link.byte_offset)
+            .collect();
+
         for line_info in &ctx.lines {
             if line_info.in_code_block || line_info.in_front_matter {
                 continue;
             }
 
-            let line_content = line_info.content(ctx.content);
+            // Blockquote markers are not part of the text a definition is read from.
+            let (line_content, line_start) = match line_info.blockquote.as_deref() {
+                Some(bq) => (bq.content.as_str(), line_info.byte_offset + bq.prefix.len()),
+                None => (line_info.content(ctx.content), line_info.byte_offset),
+            };
 
             // Quick check: skip lines without '[' (no possible references)
             if !line_content.contains('[') {
@@ -372,7 +418,7 @@ impl MD053LinkImageReferenceDefinitions {
             }
 
             // Skip lines that are reference definitions
-            if REFERENCE_DEFINITION_REGEX.is_match(line_content) {
+            if REFERENCE_DEFINITION_REGEX.is_match(line_content) || LABEL_ONLY_DEFINITION_REGEX.is_match(line_content) {
                 continue;
             }
 
@@ -393,7 +439,16 @@ impl MD053LinkImageReferenceDefinitions {
                         continue;
                     }
 
-                    let match_byte_offset = line_info.byte_offset + match_start;
+                    let match_byte_offset = line_start + match_start;
+
+                    // Text inside a definition (a list-marker line, a title on a
+                    // following line) is no usage.
+                    if ctx.is_in_reference_def(match_byte_offset)
+                        || ctx.is_in_obsidian_comment(match_byte_offset)
+                        || inline_link_starts.contains(&match_byte_offset)
+                    {
+                        continue;
+                    }
 
                     // Binary search for code span containment
                     let in_code_span = span_ranges
@@ -505,8 +560,6 @@ impl Rule for MD053LinkImageReferenceDefinitions {
         let mut warnings = Vec::new();
 
         // Check for duplicate definitions (case-insensitive per CommonMark spec)
-        let mut seen_definitions: HashMap<String, (String, usize)> = HashMap::new(); // lowercase -> (original, first_line)
-
         for (definition_id, ranges) in &definitions {
             // Skip ignored definitions for duplicate checking
             if self.is_ignored_definition(definition_id) {
@@ -533,41 +586,6 @@ impl Rule for MD053LinkImageReferenceDefinitions {
                             severity: Severity::Warning,
                             fix: None,
                         });
-                    }
-                }
-            }
-
-            // Track for case-variant duplicates
-            if let Some(&(start_line, _)) = ranges.first() {
-                // Find the original case version from the line
-                if let Some(line_info) = ctx.lines.get(start_line)
-                    && let Some(caps) = REFERENCE_DEFINITION_REGEX.captures(line_info.content(ctx.content))
-                {
-                    let original_id = caps.get(1).unwrap().as_str().trim();
-                    let lower_id = Self::normalize_reference(original_id);
-
-                    if let Some((first_original, first_line)) = seen_definitions.get(&lower_id) {
-                        // Found a case-variant duplicate
-                        if first_original != original_id {
-                            let line_num = start_line + 1;
-                            let line_content = line_info.content(ctx.content);
-                            let (start_line_1idx, start_col, end_line, end_col) =
-                                calculate_line_range(line_num, line_content);
-
-                            warnings.push(LintWarning {
-                                    rule_name: Some(self.name().to_string()),
-                                    line: start_line_1idx,
-                                    column: start_col,
-                                    end_line,
-                                    end_column: end_col,
-                                    message: format!("Duplicate link or image reference definition: [{}] (conflicts with [{}] on line {})",
-                                                   original_id, first_original, first_line + 1),
-                                    severity: Severity::Warning,
-                                    fix: None,
-                                });
-                        }
-                    } else {
-                        seen_definitions.insert(lower_id, (original_id.to_string(), start_line));
                     }
                 }
             }
@@ -618,6 +636,108 @@ impl Rule for MD053LinkImageReferenceDefinitions {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    #[test]
+    fn test_unused_wrapped_definition_is_reported() {
+        let rule = MD053LinkImageReferenceDefinitions::new();
+        let content = "[unused]:\n  https://example.com\n\nSome prose.\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "wrapped definition should be reported: {warnings:?}");
+        assert!(warnings[0].message.contains("[unused]"));
+    }
+
+    fn warnings_of(content: &str) -> Vec<(usize, usize, String)> {
+        let rule = MD053LinkImageReferenceDefinitions::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let mut warnings: Vec<_> = rule
+            .check(&ctx)
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.line, w.column, w.message))
+            .collect();
+        warnings.sort();
+        warnings
+    }
+
+    #[test]
+    fn test_unused_definitions_in_containers_are_reported() {
+        for (content, line) in [
+            ("# T\n\n> [unused]: https://example.com\n", 3),
+            ("# T\n\n> [unused]:\n>   https://example.com\n", 3),
+            ("# T\n\n> > [unused]: https://example.com\n", 3),
+            ("# T\n\n> - a\n>\n>   [unused]: https://example.com\n", 5),
+            ("# T\n\n- a\n\n  > [unused]: https://example.com\n", 5),
+            ("# T\n\n- a\n  - b\n\n    [unused]: https://example.com\n", 6),
+            ("# T\n\n- a\n  - b\n\n    [unused]:\n    https://example.com\n", 6),
+            ("# T\n\n1. a\n   - b\n\n     [unused]: https://example.com\n", 6),
+            ("# T\n\n- a\n\n\t[unused]: https://example.com\n", 5),
+            ("# T\n\n- [unused]: https://example.com\n", 3),
+            ("# T\n\n- > [unused]: https://example.com\n", 3),
+        ] {
+            assert_eq!(
+                warnings_of(content),
+                vec![(line, 1, "Unused link/image reference: [unused]".to_string())],
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_used_definitions_in_containers_are_not_reported() {
+        for definition in [
+            "> [used]: https://example.com",
+            "- a\n  - b\n\n    [used]: https://example.com",
+            "- a\n  - b\n\n    [used]:\n    https://example.com",
+            "> - a\n>\n>   [used]: https://example.com",
+            "- [used]: https://example.com",
+        ] {
+            let content = format!("# T\n\nSee [used].\n\n{definition}\n");
+            assert_eq!(warnings_of(&content), vec![], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_reference_inside_a_definition_title_is_not_a_usage() {
+        for definition in [
+            "> [unused]: https://example.com \"[text][unused]\"",
+            "- a\n  - b\n\n    [unused]: https://example.com \"[text][unused]\"",
+        ] {
+            let content = format!("# T\n\n{definition}\n");
+            assert_eq!(warnings_of(&content).len(), 1, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_footnote_definition_line_in_a_blockquote_is_not_scanned_for_usages() {
+        assert_eq!(
+            warnings_of("# T\n\n> [^1]: [foo](/else)\n\n[foo]: /unused\n"),
+            vec![(5, 1, "Unused link/image reference: [foo]".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_definition_shaped_text_still_counts_as_a_usage() {
+        for content in [
+            "# T\n\nOptions are\n[foo]:\n\n[foo]: https://example.com\n",
+            "# T\n\n[foo]:\n\n[foo]: https://example.com\n",
+            "# T\n\n- a\n  - b\n\n    Options are\n    [foo]: https://example.com\n\n    [foo]: https://example.org\n",
+        ] {
+            assert_eq!(warnings_of(content), vec![], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_duplicate_definitions_in_containers_are_reported() {
+        assert_eq!(
+            warnings_of("# T\n\nSee [dup].\n\n> [dup]: /a\n> [dup]: /b\n"),
+            vec![(6, 1, "Duplicate link or image reference definition: [dup]".to_string())]
+        );
+        assert_eq!(
+            warnings_of("# T\n\nSee [dup].\n\n- a\n  - b\n\n    [dup]: /a\n\n    [dup]: /b\n"),
+            vec![(10, 1, "Duplicate link or image reference definition: [dup]".to_string())]
+        );
+    }
 
     #[test]
     fn test_used_references_follow_unicode_case_fold_and_label_whitespace() {
@@ -766,6 +886,18 @@ mod tests {
             2,
             "a definition line must never register as a usage of another definition: {result:?}"
         );
+    }
+
+    #[test]
+    fn wiki_separator_in_a_shortcut_preserves_the_reference_usage() {
+        let rule = MD053LinkImageReferenceDefinitions::new();
+        for usage in ["[[a ![x|y] more]]", "![[a [x|y] more]]"] {
+            let content = format!("{usage}\n\n[x|y]: photo.png\n[unused]: unused.png\n");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{usage}");
+            assert_eq!(warnings[0].line, 4);
+        }
     }
 
     #[test]

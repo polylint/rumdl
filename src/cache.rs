@@ -3,11 +3,16 @@
 //! Inspired by Ruff's caching implementation, this module provides fast caching
 //! of lint results to avoid re-checking unchanged files.
 //!
-//! Cache key: (file_content_hash, config_hash, rules_hash, dependency_fingerprint)
+//! Cache key: (file_content_hash, flavor, config_hash, rules_hash, dependency_fingerprint)
 //! Cache value: `Vec<LintWarning>`
-//! Storage: .rumdl_cache/{version}/{hash}.json
+//! Storage: .rumdl_cache/{version}/{hash}_{flavor}_{rules}.json
+//!
+//! The flavor is part of the key because it is resolved per file (per-file
+//! patterns, file names) rather than by the config hash, and the same bytes can
+//! lint differently under two flavors.
 
-use rumdl_lib::rule::LintWarning;
+use rumdl_lib::config::MarkdownFlavor;
+use rumdl_lib::rule::{CacheDependency, LintWarning};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,7 +120,7 @@ struct CacheEntry {
     warnings: Vec<LintWarning>,
     /// The source of a freshly computed report. Ordinary cache consumers keep
     /// their existing validation; reuse between commands additionally requires
-    /// this identity because per-file ignores and flavor can vary by path.
+    /// this identity because per-file ignores can vary by path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_path: Option<String>,
     /// Filesystem state that active per-file rules depend on.
@@ -134,32 +139,23 @@ struct CacheEntry {
 struct FormatStabilityEntry {
     source_path: String,
     file_hash: String,
+    flavor: MarkdownFlavor,
     config_hash: String,
     rules_hash: String,
     version: String,
 }
 
 impl FormatStabilityEntry {
-    fn new(source_path: &str, file_hash: &str, config_hash: &str, rules_hash: &str) -> Self {
+    fn new(source_path: &str, file_hash: &str, flavor: MarkdownFlavor, config_hash: &str, rules_hash: &str) -> Self {
         Self {
             source_path: source_path.to_owned(),
             file_hash: file_hash.to_owned(),
+            flavor,
             config_hash: config_hash.to_owned(),
             rules_hash: rules_hash.to_owned(),
             version: VERSION.to_owned(),
         }
     }
-}
-
-/// Cross-file state available while validating a cache entry.
-#[derive(Debug, Clone, Copy)]
-pub enum DependencyFingerprint<'a> {
-    /// No active per-file rule depends on cross-file state.
-    NotRequired,
-    /// A dependency-aware rule is active but its content-matched index is absent.
-    Unavailable,
-    /// The fingerprint computed from the current filesystem state.
-    Current(&'a str),
 }
 
 /// The cache directory used when nothing configures one.
@@ -169,18 +165,39 @@ pub const DEFAULT_CACHE_DIR: &str = ".rumdl_cache";
 /// an explicit CLI flag, `RUMDL_CACHE_DIR`, the config `cache-dir`, then
 /// [`DEFAULT_CACHE_DIR`].
 ///
-/// A leading `~/` expands to the home directory, and a path that is still
-/// relative resolves against the project root. Both `check` and `clean` resolve
-/// through here: a divergence between them would leave `rumdl clean` wiping a
-/// different directory than the one `check` filled.
-pub fn resolve_cache_dir(cli: Option<&str>, config: Option<&str>, project_root: Option<&Path>) -> PathBuf {
-    let configured = cli
-        .map(str::to_string)
-        .or_else(|| std::env::var("RUMDL_CACHE_DIR").ok())
-        .or_else(|| config.map(str::to_string))
-        .unwrap_or_else(|| DEFAULT_CACHE_DIR.to_string());
+/// A leading `~/` expands to the home directory. A path that is still relative
+/// resolves against `project_root`, except for [`DEFAULT_CACHE_DIR`] when an
+/// explicit `--config` path was passed (in which case it stays relative to the
+/// current working directory rather than the external config's directory). Both
+/// `check` and `clean` resolve through here: a divergence between them would
+/// leave `rumdl clean` wiping a different directory than the one `check` filled.
+pub fn resolve_cache_dir(
+    cli: Option<&str>,
+    config: Option<&str>,
+    project_root: Option<&Path>,
+    explicit_config: bool,
+) -> PathBuf {
+    let env = std::env::var("RUMDL_CACHE_DIR").ok();
+    resolve_cache_dir_with_env(cli, env.as_deref(), config, project_root, explicit_config)
+}
 
-    let cache_dir = PathBuf::from(rumdl_lib::discovery::expand_home_prefix(&configured).as_ref());
+fn resolve_cache_dir_with_env(
+    cli: Option<&str>,
+    env: Option<&str>,
+    config: Option<&str>,
+    project_root: Option<&Path>,
+    explicit_config: bool,
+) -> PathBuf {
+    let (configured, is_default) = match cli.or(env).or(config) {
+        Some(value) => (value, false),
+        None => (DEFAULT_CACHE_DIR, true),
+    };
+
+    let cache_dir = PathBuf::from(rumdl_lib::discovery::expand_home_prefix(configured).as_ref());
+
+    if is_default && explicit_config {
+        return cache_dir;
+    }
 
     match project_root {
         Some(root) if cache_dir.is_relative() => root.join(cache_dir),
@@ -255,7 +272,9 @@ impl LintCache {
         let start = std::time::Instant::now();
         // Serialize config to JSON and hash it
         // If serialization fails, return a default hash
-        let config_json = serde_json::to_string(config).unwrap_or_default();
+        // `withheld_rule_values` is not serialized, but it decides whether a
+        // warning may quote a rule's settings, so the warnings depend on it.
+        let config_json = serde_json::to_string(&(config, &config.withheld_rule_values)).unwrap_or_default();
         let hash = blake3::hash(config_json.as_bytes()).to_hex().to_string();
         #[cfg(feature = "profiling")]
         rumdl_lib::profiling::record_duration("cache: hash config", start.elapsed());
@@ -281,20 +300,27 @@ impl LintCache {
 
     /// Get the cache file path for a given content and config hash
     /// Includes rules_hash in filename to separate different rule configurations
-    fn cache_file_path(&self, file_hash: &str, rules_hash: &str) -> PathBuf {
+    fn cache_file_path(&self, file_hash: &str, flavor: MarkdownFlavor, rules_hash: &str) -> PathBuf {
         // Use 16 chars of rules_hash to reduce collision probability
         // (8 chars = 2^32 combinations, 16 chars = 2^64 combinations)
         let short_rules_hash = &rules_hash[..16];
         self.cache_dir
             .join(VERSION)
-            .join(format!("{file_hash}_{short_rules_hash}.json"))
+            .join(format!("{file_hash}_{flavor}_{short_rules_hash}.json"))
     }
 
-    fn format_cache_path(&self, source_path: &str, file_hash: &str, rules_hash: &str) -> PathBuf {
+    fn format_cache_path(
+        &self,
+        source_path: &str,
+        file_hash: &str,
+        flavor: MarkdownFlavor,
+        rules_hash: &str,
+    ) -> PathBuf {
         let path_hash = blake3::hash(source_path.as_bytes());
-        self.cache_dir
-            .join(VERSION)
-            .join(format!("format-{path_hash}_{file_hash}_{}.json", &rules_hash[..16]))
+        self.cache_dir.join(VERSION).join(format!(
+            "format-{path_hash}_{file_hash}_{flavor}_{}.json",
+            &rules_hash[..16]
+        ))
     }
 
     /// Check a format-only fixed point without interpreting it as a lint report.
@@ -302,14 +328,15 @@ impl LintCache {
         &self,
         source_path: &str,
         file_hash: &str,
+        flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
     ) -> bool {
         if !self.enabled {
             return false;
         }
-        let path = self.format_cache_path(source_path, file_hash, rules_hash);
-        let expected = FormatStabilityEntry::new(source_path, file_hash, config_hash, rules_hash);
+        let path = self.format_cache_path(source_path, file_hash, flavor, rules_hash);
+        let expected = FormatStabilityEntry::new(source_path, file_hash, flavor, config_hash, rules_hash);
         let hit = fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<FormatStabilityEntry>(&bytes).ok())
@@ -323,15 +350,22 @@ impl LintCache {
     }
 
     /// Store only a converged result whose formatting has no filesystem inputs.
-    pub(crate) fn set_format_stable(&self, source_path: &str, file_hash: &str, config_hash: &str, rules_hash: &str) {
+    pub(crate) fn set_format_stable(
+        &self,
+        source_path: &str,
+        file_hash: &str,
+        flavor: MarkdownFlavor,
+        config_hash: &str,
+        rules_hash: &str,
+    ) {
         if !self.enabled {
             return;
         }
-        let path = self.format_cache_path(source_path, file_hash, rules_hash);
+        let path = self.format_cache_path(source_path, file_hash, flavor, rules_hash);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let entry = FormatStabilityEntry::new(source_path, file_hash, config_hash, rules_hash);
+        let entry = FormatStabilityEntry::new(source_path, file_hash, flavor, config_hash, rules_hash);
         if let Ok(bytes) = serde_json::to_vec(&entry) {
             match atomic_write(&path, &bytes) {
                 Ok(()) => self.record_write(),
@@ -370,9 +404,10 @@ impl LintCache {
     ) -> Result<Vec<LintWarning>, CacheMissReason> {
         self.get_with_reason_for_hash_and_dependencies(
             file_hash,
+            MarkdownFlavor::Standard,
             config_hash,
             rules_hash,
-            DependencyFingerprint::NotRequired,
+            &CacheDependency::NotRequired,
         )
     }
 
@@ -380,26 +415,28 @@ impl LintCache {
     pub fn get_with_reason_for_hash_and_dependencies(
         &self,
         file_hash: &str,
+        flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
-        dependency_fingerprint: DependencyFingerprint<'_>,
+        dependency: &CacheDependency,
     ) -> Result<Vec<LintWarning>, CacheMissReason> {
-        self.get_entry_with_reason(file_hash, config_hash, rules_hash, dependency_fingerprint)
+        self.get_entry_with_reason(file_hash, flavor, config_hash, rules_hash, dependency)
             .map(|entry| entry.warnings)
     }
 
     fn get_entry_with_reason(
         &self,
         file_hash: &str,
+        flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
-        dependency_fingerprint: DependencyFingerprint<'_>,
+        dependency: &CacheDependency,
     ) -> Result<CacheEntry, CacheMissReason> {
         if !self.enabled {
             return Err(CacheMissReason::Disabled);
         }
 
-        let cache_path = self.cache_file_path(file_hash, rules_hash);
+        let cache_path = self.cache_file_path(file_hash, flavor, rules_hash);
 
         // Try to read cache file
         #[cfg(feature = "profiling")]
@@ -463,17 +500,17 @@ impl LintCache {
                 current: VERSION,
             });
         }
-        match dependency_fingerprint {
-            DependencyFingerprint::NotRequired => {}
-            DependencyFingerprint::Unavailable => {
+        match dependency {
+            CacheDependency::NotRequired => {}
+            CacheDependency::Unavailable => {
                 self.record_miss();
                 return Err(CacheMissReason::CrossFileStateUnavailable);
             }
-            DependencyFingerprint::Current(current) if entry.dependency_fingerprint.as_deref() != Some(current) => {
+            CacheDependency::Fingerprint(current) if entry.dependency_fingerprint.as_ref() != Some(current) => {
                 self.record_miss();
                 return Err(CacheMissReason::CrossFileStateChanged);
             }
-            DependencyFingerprint::Current(_) => {}
+            CacheDependency::Fingerprint(_) => {}
         }
 
         // Cache hit!
@@ -492,12 +529,19 @@ impl LintCache {
     pub(crate) fn has_empty_lint_report(
         &self,
         file_hash: &str,
+        flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
         accepts_source: impl FnOnce(Option<&str>) -> bool,
     ) -> bool {
-        self.get_entry_with_reason(file_hash, config_hash, rules_hash, DependencyFingerprint::NotRequired)
-            .is_ok_and(|entry| entry.warnings.is_empty() && accepts_source(entry.source_path.as_deref()))
+        self.get_entry_with_reason(
+            file_hash,
+            flavor,
+            config_hash,
+            rules_hash,
+            &CacheDependency::NotRequired,
+        )
+        .is_ok_and(|entry| entry.warnings.is_empty() && accepts_source(entry.source_path.as_deref()))
     }
 
     /// Store lint results in cache
@@ -526,6 +570,7 @@ impl LintCache {
         self.set_report(
             None,
             file_hash,
+            MarkdownFlavor::Standard,
             config_hash,
             rules_hash,
             warnings,
@@ -534,10 +579,12 @@ impl LintCache {
     }
 
     /// Store a fresh native-file report with the source that produced it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_report_for_path(
         &self,
         source_path: &str,
         file_hash: &str,
+        flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
         warnings: Vec<LintWarning>,
@@ -546,6 +593,7 @@ impl LintCache {
         self.set_report(
             Some(source_path),
             file_hash,
+            flavor,
             config_hash,
             rules_hash,
             warnings,
@@ -553,10 +601,12 @@ impl LintCache {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_report(
         &self,
         source_path: Option<&str>,
         file_hash: &str,
+        flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
         warnings: Vec<LintWarning>,
@@ -566,7 +616,7 @@ impl LintCache {
             return;
         }
 
-        let cache_path = self.cache_file_path(file_hash, rules_hash);
+        let cache_path = self.cache_file_path(file_hash, flavor, rules_hash);
 
         // Create cache directory if it doesn't exist
         if let Some(parent) = cache_path.parent() {
@@ -694,17 +744,67 @@ impl LintCache {
 
 #[cfg(test)]
 mod tests {
+    const STD: rumdl_lib::config::MarkdownFlavor = rumdl_lib::config::MarkdownFlavor::Standard;
+    const MKDOCS: rumdl_lib::config::MarkdownFlavor = rumdl_lib::config::MarkdownFlavor::MkDocs;
+
+    #[test]
+    fn reports_for_the_same_bytes_are_kept_per_flavor() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = super::LintCache::new(dir.path().to_path_buf(), true);
+        cache.init().unwrap();
+        let file_hash = super::LintCache::hash_content("# Title\n");
+        let rules_hash = "a".repeat(64);
+        let warning = |message: &str| rumdl_lib::rule::LintWarning {
+            message: message.to_string(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 1,
+            severity: rumdl_lib::rule::Severity::Warning,
+            fix: None,
+            rule_name: Some("MD001".to_string()),
+        };
+        let lookup = |flavor| {
+            cache.get_with_reason_for_hash_and_dependencies(
+                &file_hash,
+                flavor,
+                "config",
+                &rules_hash,
+                &super::CacheDependency::NotRequired,
+            )
+        };
+        cache.set_report_for_path(
+            "a.md",
+            &file_hash,
+            STD,
+            "config",
+            &rules_hash,
+            vec![warning("std")],
+            None,
+        );
+        assert!(matches!(
+            lookup(MKDOCS),
+            Err(super::CacheMissReason::MissingEntry { .. })
+        ));
+        cache.set_report_for_path("b.md", &file_hash, MKDOCS, "config", &rules_hash, Vec::new(), None);
+        // Neither entry replaces the other.
+        assert_eq!(lookup(STD).unwrap()[0].message, "std");
+        assert!(lookup(MKDOCS).unwrap().is_empty());
+        assert!(!cache.has_empty_lint_report(&file_hash, STD, "config", &rules_hash, |_| true));
+        assert!(cache.has_empty_lint_report(&file_hash, MKDOCS, "config", &rules_hash, |_| true));
+    }
+
     #[test]
     fn cross_command_empty_report_reuse_requires_the_original_source() {
         let dir = tempfile::tempdir().unwrap();
         let cache = super::LintCache::new(dir.path().to_path_buf(), true);
         let file_hash = super::LintCache::hash_content("# Title\n");
         let rules_hash = "a".repeat(64);
-        cache.set_report_for_path("a.md", &file_hash, "config", &rules_hash, Vec::new(), None);
+        cache.set_report_for_path("a.md", &file_hash, STD, "config", &rules_hash, Vec::new(), None);
         let original_source = |source: Option<&str>| source == Some("a.md");
-        assert!(cache.has_empty_lint_report(&file_hash, "config", &rules_hash, original_source));
-        assert!(!cache.has_empty_lint_report(&file_hash, "config", &rules_hash, |source| source == Some("b.md")));
-        assert!(!cache.has_empty_lint_report(&file_hash, "other config", &rules_hash, original_source));
+        assert!(cache.has_empty_lint_report(&file_hash, STD, "config", &rules_hash, original_source));
+        assert!(!cache.has_empty_lint_report(&file_hash, STD, "config", &rules_hash, |source| source == Some("b.md")));
+        assert!(!cache.has_empty_lint_report(&file_hash, STD, "other config", &rules_hash, original_source));
 
         // Legacy entries remain valid for diagnostics. Formatting rejects
         // them through its source predicate, within and between commands.
@@ -715,8 +815,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(cache.has_empty_lint_report(&file_hash, "config", &rules_hash, |_| true));
-        assert!(!cache.has_empty_lint_report(&file_hash, "config", &rules_hash, original_source));
+        assert!(cache.has_empty_lint_report(&file_hash, STD, "config", &rules_hash, |_| true));
+        assert!(!cache.has_empty_lint_report(&file_hash, STD, "config", &rules_hash, original_source));
     }
 
     #[test]
@@ -727,14 +827,16 @@ mod tests {
         let file_hash = super::LintCache::hash_content("# Title\n");
         let rules_hash = super::LintCache::hash_content("rules");
         let other_rules = super::LintCache::hash_content("other rules");
-        cache.set_format_stable("a.md", &file_hash, "config", &rules_hash);
-        assert!(cache.format_is_stable("a.md", &file_hash, "config", &rules_hash));
-        assert!(!cache.format_is_stable("b.md", &file_hash, "config", &rules_hash));
-        assert!(!cache.format_is_stable("a.md", &file_hash, "other config", &rules_hash));
-        assert!(!cache.format_is_stable("a.md", &file_hash, "config", &other_rules));
+        cache.set_format_stable("a.md", &file_hash, STD, "config", &rules_hash);
+        assert!(cache.format_is_stable("a.md", &file_hash, STD, "config", &rules_hash));
+        assert!(!cache.format_is_stable("b.md", &file_hash, STD, "config", &rules_hash));
+        assert!(!cache.format_is_stable("a.md", &file_hash, STD, "other config", &rules_hash));
+        assert!(!cache.format_is_stable("a.md", &file_hash, STD, "config", &other_rules));
+        assert!(!cache.format_is_stable("a.md", &file_hash, MKDOCS, "config", &rules_hash));
         assert!(!cache.format_is_stable(
             "a.md",
             &super::LintCache::hash_content("changed"),
+            STD,
             "config",
             &rules_hash
         ));
@@ -743,11 +845,11 @@ mod tests {
                 .get_with_reason_for_hash(&file_hash, "config", &rules_hash)
                 .is_err()
         );
-        std::fs::write(cache.format_cache_path("a.md", &file_hash, &rules_hash), "partial").unwrap();
-        assert!(!cache.format_is_stable("a.md", &file_hash, "config", &rules_hash));
+        std::fs::write(cache.format_cache_path("a.md", &file_hash, STD, &rules_hash), "partial").unwrap();
+        assert!(!cache.format_is_stable("a.md", &file_hash, STD, "config", &rules_hash));
         let disabled = super::LintCache::new(dir.path().join("disabled"), false);
-        disabled.set_format_stable("a.md", &file_hash, "config", &rules_hash);
-        assert!(!disabled.format_is_stable("a.md", &file_hash, "config", &rules_hash));
+        disabled.set_format_stable("a.md", &file_hash, STD, "config", &rules_hash);
+        assert!(!disabled.format_is_stable("a.md", &file_hash, STD, "config", &rules_hash));
         assert!(!dir.path().join("disabled").exists());
     }
     use super::*;
@@ -1088,6 +1190,127 @@ enabled = true
             payloads.iter().any(|p| p == &final_bytes),
             "final cache file must equal exactly one writer's full payload, got {} bytes",
             final_bytes.len()
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_default() {
+        let root = Path::new("/project");
+
+        // Auto-discovered config: default resolves against project_root
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, None, Some(root), false),
+            root.join(DEFAULT_CACHE_DIR)
+        );
+
+        // Explicit --config: default stays relative to CWD
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, None, Some(root), true),
+            PathBuf::from(DEFAULT_CACHE_DIR)
+        );
+
+        // No config / no project_root: default stays relative to CWD
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, None, None, false),
+            PathBuf::from(DEFAULT_CACHE_DIR)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_config_value() {
+        let root = Path::new("/project");
+
+        // Relative config cache-dir resolves against project_root even with explicit --config
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, Some(".custom_cache"), Some(root), false),
+            root.join(".custom_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, Some(".custom_cache"), Some(root), true),
+            root.join(".custom_cache")
+        );
+
+        // Absolute config cache-dir is preserved
+        let abs = if cfg!(windows) {
+            r"C:\tmp\rumdl-cache"
+        } else {
+            "/tmp/rumdl-cache"
+        };
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, Some(abs), Some(root), true),
+            PathBuf::from(abs)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_env_var() {
+        let root = Path::new("/project");
+
+        // Relative RUMDL_CACHE_DIR resolves against project_root when present
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some("env_cache"), Some("cfg_cache"), Some(root), false),
+            root.join("env_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some("env_cache"), Some("cfg_cache"), Some(root), true),
+            root.join("env_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some("env_cache"), None, None, false),
+            PathBuf::from("env_cache")
+        );
+
+        // Absolute RUMDL_CACHE_DIR is preserved
+        let abs = if cfg!(windows) {
+            r"C:\tmp\env-cache"
+        } else {
+            "/tmp/env-cache"
+        };
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some(abs), Some("cfg_cache"), Some(root), true),
+            PathBuf::from(abs)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_cli_flag_and_precedence() {
+        let root = Path::new("/project");
+
+        // CLI flag takes precedence over env var and config
+        assert_eq!(
+            resolve_cache_dir_with_env(
+                Some("cli_cache"),
+                Some("env_cache"),
+                Some("cfg_cache"),
+                Some(root),
+                false
+            ),
+            root.join("cli_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(
+                Some("cli_cache"),
+                Some("env_cache"),
+                Some("cfg_cache"),
+                Some(root),
+                true
+            ),
+            root.join("cli_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(Some("cli_cache"), Some("env_cache"), Some("cfg_cache"), None, false),
+            PathBuf::from("cli_cache")
+        );
+
+        // Absolute CLI flag is preserved
+        let abs = if cfg!(windows) {
+            r"C:\tmp\cli-cache"
+        } else {
+            "/tmp/cli-cache"
+        };
+        assert_eq!(
+            resolve_cache_dir_with_env(Some(abs), Some("env_cache"), Some("cfg_cache"), Some(root), true),
+            PathBuf::from(abs)
         );
     }
 }

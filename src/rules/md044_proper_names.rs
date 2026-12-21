@@ -11,6 +11,7 @@ mod md044_config;
 pub(super) use md044_config::MD044Config;
 
 type WarningPosition = (usize, usize, String, usize); // (line, column, found_name, proper_name_index)
+type ViolationCache = HashMap<(crate::config::MarkdownFlavor, u64), Vec<WarningPosition>>;
 
 /// Bound repeated delimiter scans in one line. Ordinary links need no index.
 /// Queries can start after an opening byte that was escaped in the full line,
@@ -150,7 +151,7 @@ pub struct MD044ProperNames {
     exact_names: HashSet<String>,
     /// Lowercased `ignore_frontmatter_fields`, for case-insensitive lookup.
     ignore_fields: HashSet<String>,
-    // Memoizes name violations keyed by content hash. Deliberately behind an
+    // Memoizes name violations keyed by flavor and content hash. Deliberately behind an
     // `Arc<Mutex<..>>` so it is SHARED across clones: rule instances are cloned
     // per config group and recreated for inline-config overrides, and the same
     // file's content is frequently re-checked (check then fix), so a shared
@@ -158,7 +159,7 @@ pub struct MD044ProperNames {
     // in, same warnings out); the cache only affects how fast that answer is
     // produced. The lock is held only for the map get/insert, never across the
     // regex scan.
-    content_cache: Arc<Mutex<HashMap<u64, Vec<WarningPosition>>>>,
+    content_cache: Arc<Mutex<ViolationCache>>,
 }
 
 impl MD044ProperNames {
@@ -189,7 +190,6 @@ impl MD044ProperNames {
         let ignore_fields = config
             .ignore_frontmatter_fields
             .iter()
-            .flatten()
             .map(|f| f.to_lowercase())
             .collect();
         Self {
@@ -278,12 +278,12 @@ impl MD044ProperNames {
     // The caller has already checked for configured names present in the content.
     fn find_name_violations(&self, ctx: &crate::lint_context::LintContext) -> Vec<WarningPosition> {
         let content = ctx.content;
-        // Check if we have cached results
-        let hash = fast_hash(content);
+        // The flavor decides which lines are comments, JSX or code, so it is part of the key
+        let key = (ctx.flavor, fast_hash(content));
         {
             // Use a separate scope for borrowing to minimize lock time
             if let Ok(cache) = self.content_cache.lock()
-                && let Some(cached) = cache.get(&hash)
+                && let Some(cached) = cache.get(&key)
             {
                 return cached.clone();
             }
@@ -408,7 +408,9 @@ impl MD044ProperNames {
 
                 // Skip matches inside HTML tag attributes (handles multi-line tags)
                 let byte_pos = line_info.byte_offset + start_pos;
-                if crate::inline_config::offset_in_ranges(&directive_comments, byte_pos) {
+                if ctx.overlaps_obsidian_comment(byte_pos, line_info.byte_offset + end_pos)
+                    || crate::inline_config::offset_in_ranges(&directive_comments, byte_pos)
+                {
                     continue;
                 }
                 if ctx.is_in_html_tag(byte_pos) {
@@ -540,7 +542,7 @@ impl MD044ProperNames {
 
         // Store in cache (ignore if mutex is poisoned)
         if let Ok(mut cache) = self.content_cache.lock() {
-            cache.insert(hash, violations.clone());
+            cache.insert(key, violations.clone());
         }
         violations
     }
@@ -609,7 +611,14 @@ impl MD044ProperNames {
     /// `Some(true)` for the URL or reference portion, `Some(false)` for the alt
     /// text, and `None` when the position is in no image at all.
     fn image_verdict(ctx: &crate::lint_context::LintContext, byte_pos: usize) -> Option<bool> {
-        let image = ctx.image_containing(byte_pos)?;
+        let image = ctx.image_containing(byte_pos);
+        // A complete nested image still has its own editable description.
+        if let Some(clipped) = ctx.clipped_label_containing(byte_pos)
+            && !image.is_some_and(|inner| inner.byte_offset >= clipped.span.start && inner.byte_end <= clipped.span.end)
+        {
+            return Some(true);
+        }
+        let image = image?;
 
         // Image starts with '![' so alt text starts at byte_offset + 2
         let alt_start = image.byte_offset + 2;
@@ -1330,6 +1339,16 @@ mod tests {
     }
 
     #[test]
+    fn whole_words_recognizes_emphasis_in_front_matter_values() {
+        let rule = whole_word_rule(&["ABC"]);
+        for body in ["Body.", "$x$"] {
+            let content = format!("---\ntitle: \"foo-__abc__-bar\"\n---\n\n{body}\n");
+            let ctx = create_context(&content);
+            assert_eq!(rule.fix(&ctx).unwrap(), content.replace("__abc__", "__ABC__"));
+        }
+    }
+
+    #[test]
     fn whole_words_preserves_identifiers_inside_emphasis() {
         let rule = whole_word_rule(&["ABC"]);
         let content = "_123-abc-def_ _foo_abc_bar_ __foo__abc__bar__\n\
@@ -1718,6 +1737,25 @@ javascript in code block
         let result = rule.check(&ctx).unwrap();
         assert_eq!(result.len(), 1, "An unconfigured casing still flags");
         assert_eq!(result[0].message, "Proper name 'github' should be 'Github'");
+    }
+
+    #[test]
+    fn test_same_content_checked_under_each_flavor() {
+        use crate::config::MarkdownFlavor;
+
+        // `{/* ... */}` is a comment only in MDX, so the same bytes lint differently by flavor
+        let content = "{/* javascript */}\n";
+        for order in [
+            [MarkdownFlavor::Standard, MarkdownFlavor::MDX],
+            [MarkdownFlavor::MDX, MarkdownFlavor::Standard],
+        ] {
+            let rule = MD044ProperNames::new(vec!["JavaScript".to_string()], true);
+            for flavor in order {
+                let ctx = LintContext::new(content, flavor, None);
+                let expected = usize::from(flavor == MarkdownFlavor::Standard);
+                assert_eq!(rule.check(&ctx).unwrap().len(), expected, "{flavor:?} after {order:?}");
+            }
+        }
     }
 
     #[test]
@@ -3132,7 +3170,7 @@ Visit [github documentation](https://github.com/docs) for details.
     fn rule_ignoring(names: &[&str], ignore: &[&str]) -> MD044ProperNames {
         MD044ProperNames::from_config_struct(MD044Config {
             names: names.iter().map(ToString::to_string).collect(),
-            ignore_frontmatter_fields: Some(ignore.iter().map(ToString::to_string).collect()),
+            ignore_frontmatter_fields: ignore.iter().map(ToString::to_string).collect(),
             ..Default::default()
         })
     }
@@ -3652,6 +3690,27 @@ Visit [github documentation](https://github.com/docs) for details.
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_wiki_separator_inside_link_or_image_protects_the_destination() {
+        use crate::config::MarkdownFlavor;
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::Obsidian] {
+            let content = concat!(
+                "[[a ![x|y](./github/logo.png)]] github [[a|github]] ![github](./github/logo.png)\n\n",
+                "[[a ![x|![github](u)](v)]] ![[a [x|![icon](i)](./github/logo.png)]]"
+            );
+            let ctx = LintContext::new(content, flavor, None);
+            let rule = MD044ProperNames::new(vec!["GitHub".into()], false);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 4);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                concat!(
+                    "[[a ![x|y](./github/logo.png)]] GitHub [[a|GitHub]] ![GitHub](./github/logo.png)\n\n",
+                    "[[a ![x|![GitHub](u)](v)]] ![[a [x|![icon](i)](./github/logo.png)]]"
+                )
+            );
         }
     }
 

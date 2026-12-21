@@ -64,6 +64,9 @@ pub struct CheckRunOutcome {
     /// opt-in can come from a subdirectory config, which only per-file
     /// resolution knows about, so watch mode learns it from the run it just did.
     pub reads_editorconfig: bool,
+    /// The MkDocs/Zensical config files the run read to decide flavors,
+    /// `INHERIT` parents included, canonical. Watch mode reloads when one changes.
+    pub site_config_sources: std::collections::BTreeSet<PathBuf>,
 }
 
 impl CheckRunOutcome {
@@ -77,6 +80,7 @@ impl CheckRunOutcome {
             had_tool_error: false,
             config_warning: false,
             reads_editorconfig: false,
+            site_config_sources: std::collections::BTreeSet::new(),
         }
     }
 
@@ -410,7 +414,11 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     let mut selected = std::collections::HashSet::new();
     let mut canonical_sources = std::collections::HashSet::new();
     let mut skipped = std::collections::BTreeSet::new();
-    for group in &mut config_groups {
+    // Every path a file was given as counts for its site detection, also one
+    // given in a group that does not process it.
+    let mut given_as: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut processed_by: Vec<(usize, PathBuf)> = Vec::new();
+    for (group_index, group) in config_groups.iter_mut().enumerate() {
         group.files = group
             .files
             .iter()
@@ -429,14 +437,24 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                 let path = match canonical {
                     Ok(path) => {
                         canonical_sources.insert(path.clone());
+                        given_as.entry(path.clone()).or_default().push(PathBuf::from(file));
                         path
                     }
                     Err(_) => Path::new(file).to_path_buf(),
                 };
-                let path = path.to_string_lossy().into_owned();
-                selected.insert(path.clone()).then_some(path)
+                let name = path.to_string_lossy().into_owned();
+                if !selected.insert(name.clone()) {
+                    return None;
+                }
+                processed_by.push((group_index, path));
+                Some(name)
             })
             .collect();
+    }
+    for (group_index, path) in processed_by {
+        for given in given_as.get(&path).into_iter().flatten() {
+            config_groups[group_index].config.name_file(&path, given);
+        }
     }
     config_groups.retain(|group| !group.files.is_empty());
     report_source_code_skipped(args, &skipped.into_iter().collect::<Vec<_>>());
@@ -504,7 +522,8 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
 
     let resolution_config_warning = resolution_config_warning
         | crate::resolution::report_only_mode_without_tools(&config_groups, args)
-        | crate::resolution::report_missing_tool_binaries(&config_groups, args);
+        | crate::resolution::report_missing_tool_binaries(&config_groups, args)
+        | crate::resolution::report_site_config_problems(&config_groups, args);
 
     // A subdirectory config can opt in on its own, so the answer is only known
     // once every file has been resolved.
@@ -576,6 +595,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         &output_writer
     };
 
+    let mut reflow_hint = crate::file_processor::ReflowHint::for_run(args, quiet, &output_format);
     let start_time = Instant::now();
 
     // Enable parallel processing for both check and fix modes when there are multiple files
@@ -699,6 +719,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         preflight.as_ref(),
                         format_only,
                         args.check,
+                        reflow_hint.as_ref(),
                     );
                     (file_path.to_string(), result)
                 })
@@ -853,6 +874,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     preflight.as_ref(),
                     format_only,
                     args.check,
+                    reflow_hint.as_ref(),
                 );
 
                 if file_errored {
@@ -932,6 +954,92 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         )
     };
 
+    // An aborted traversal is incomplete, irrespective of finding severity filters.
+    had_tool_error |= tool_run_state.aborted();
+
+    // Policy warnings are gathered from workers and emitted once per invocation.
+    let mut tool_policy_warnings = tool_run_state.warnings();
+    let mut invocation_error = None;
+    if !tool_run_state.checked_anything() {
+        use rumdl_lib::code_block_tools::OnMissing;
+        let policies: Vec<_> = config_groups
+            .iter()
+            .filter(|g| g.config.code_block_tools.enabled)
+            .map(|g| g.config.code_block_tools.on_no_tools_run)
+            .collect();
+        if policies
+            .iter()
+            .any(|p| matches!(p, OnMissing::Fail | OnMissing::FailFast))
+        {
+            had_tool_error = true;
+            invocation_error = Some(NO_TOOLS_MESSAGE);
+            report_no_tools_error(args);
+        } else if policies.contains(&OnMissing::Warn) {
+            tool_policy_warnings
+                .push("code-block-tools: no tools executed and no valid cached tool results were used".into());
+        }
+    }
+    config_warning |= !tool_policy_warnings.is_empty();
+    if !args.silent {
+        for message in tool_policy_warnings {
+            if args.stderr {
+                println!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+            } else {
+                eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+            }
+        }
+    }
+
+    if let Some(plan) = &preflight {
+        if had_tool_error
+            || tool_run_state.aborted()
+            || (args.deny_config_warnings && (config_warning || external_config_warning))
+        {
+            reflow_hint = None;
+            files_fixed = 0;
+            summary_issues_fixed = 0;
+            restore_preflight_diagnostics(plan, 0, &mut batch_file_warnings, args, project_root);
+            report_preflight_notice(
+                args,
+                "Preflight failed; no files were written by rumdl. Planned changes were discarded.",
+            );
+        } else {
+            match plan.apply() {
+                Ok(written) => files_fixed = written,
+                Err(failure) => {
+                    reflow_hint = None;
+                    had_tool_error = true;
+                    has_errors = true;
+                    has_issues = true;
+                    files_fixed = failure.written;
+                    summary_issues_fixed = 0;
+                    restore_preflight_diagnostics(plan, failure.written, &mut batch_file_warnings, args, project_root);
+                    total_issues += 1;
+                    let display_path = crate::file_processor::resolve_discovered_display_path(
+                        &failure.path.to_string_lossy(),
+                        args.show_full_path,
+                        project_root,
+                    );
+                    if let Some((_, warnings)) = batch_file_warnings.iter_mut().find(|(path, _)| *path == display_path)
+                    {
+                        warnings.push(failure.warning());
+                    } else {
+                        batch_file_warnings.push((display_path, vec![failure.warning()]));
+                    }
+                    let message = if failure.written == 0 {
+                        "Preflight failed; no files were written by rumdl.".to_string()
+                    } else {
+                        format!(
+                            "Preflight apply failed after writing {} file(s); earlier writes were retained.",
+                            failure.written
+                        )
+                    };
+                    report_preflight_notice(args, &message);
+                }
+            }
+        }
+    }
+
     // Phase 2: Run cross-file checks if needed
     // Joined before returning: see the spawn below.
     let mut index_drop: Option<std::thread::JoinHandle<()>> = None;
@@ -952,11 +1060,21 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             );
         }
 
+        // Cross-file checks and the persisted snapshot describe the same
+        // writes, including a partially applied preflight batch.
+        if let Some(plan) = &preflight {
+            plan.publish_indices(files_fixed, &mut file_indices);
+        }
+
         // Incremental update: only files the snapshot did not already hold
         let updated_count = file_indices.len();
         let skipped_count = total_files_processed - updated_count;
         rumdl_lib::time_section!("workspace: update stale file indexes", {
-            for (path, file_index) in file_indices {
+            for (path, mut file_index) in file_indices {
+                file_index.indexing_config = file_group_map
+                    .get(&path)
+                    .and_then(|&group| config_groups[group].cache_hashes.as_ref())
+                    .map(|hashes| hashes.indexing_config);
                 workspace_index.update_file(&path, file_index);
             }
         });
@@ -1100,90 +1218,6 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         index_drop = Some(std::thread::spawn(move || drop(workspace_index)));
     }
 
-    // An aborted traversal is incomplete, irrespective of finding severity filters.
-    had_tool_error |= tool_run_state.aborted();
-
-    // Policy warnings are gathered from workers and emitted once per invocation.
-    let mut tool_policy_warnings = tool_run_state.warnings();
-    let mut invocation_error = None;
-    if !tool_run_state.checked_anything() {
-        use rumdl_lib::code_block_tools::OnMissing;
-        let policies: Vec<_> = config_groups
-            .iter()
-            .filter(|g| g.config.code_block_tools.enabled)
-            .map(|g| g.config.code_block_tools.on_no_tools_run)
-            .collect();
-        if policies
-            .iter()
-            .any(|p| matches!(p, OnMissing::Fail | OnMissing::FailFast))
-        {
-            had_tool_error = true;
-            invocation_error = Some(NO_TOOLS_MESSAGE);
-            report_no_tools_error(args);
-        } else if policies.contains(&OnMissing::Warn) {
-            tool_policy_warnings
-                .push("code-block-tools: no tools executed and no valid cached tool results were used".into());
-        }
-    }
-    config_warning |= !tool_policy_warnings.is_empty();
-    if !args.silent {
-        for message in tool_policy_warnings {
-            if args.stderr {
-                println!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
-            } else {
-                eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
-            }
-        }
-    }
-
-    if let Some(plan) = &preflight {
-        if had_tool_error
-            || tool_run_state.aborted()
-            || (args.deny_config_warnings && (config_warning || external_config_warning))
-        {
-            files_fixed = 0;
-            summary_issues_fixed = 0;
-            restore_preflight_diagnostics(plan, 0, &mut batch_file_warnings, args, project_root);
-            report_preflight_notice(
-                args,
-                "Preflight failed; no files were written by rumdl. Planned changes were discarded.",
-            );
-        } else {
-            match plan.apply() {
-                Ok(written) => files_fixed = written,
-                Err(failure) => {
-                    had_tool_error = true;
-                    has_errors = true;
-                    has_issues = true;
-                    files_fixed = failure.written;
-                    summary_issues_fixed = 0;
-                    restore_preflight_diagnostics(plan, failure.written, &mut batch_file_warnings, args, project_root);
-                    total_issues += 1;
-                    let display_path = crate::file_processor::resolve_discovered_display_path(
-                        &failure.path.to_string_lossy(),
-                        args.show_full_path,
-                        project_root,
-                    );
-                    if let Some((_, warnings)) = batch_file_warnings.iter_mut().find(|(path, _)| *path == display_path)
-                    {
-                        warnings.push(failure.warning());
-                    } else {
-                        batch_file_warnings.push((display_path, vec![failure.warning()]));
-                    }
-                    let message = if failure.written == 0 {
-                        "Preflight failed; no files were written by rumdl.".to_string()
-                    } else {
-                        format!(
-                            "Preflight apply failed after writing {} file(s); earlier writes were retained.",
-                            failure.written
-                        )
-                    };
-                    report_preflight_notice(args, &message);
-                }
-            }
-        }
-    }
-
     // Emit batch output for collection formats
     if let Some(output) = output_format.format_batch_with_invocation(
         &batch_file_warnings,
@@ -1206,6 +1240,10 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     .unwrap_or_else(|e| eprintln!("Error writing output: {e}"));
             }
         }
+    }
+
+    if let Some(hint) = reflow_hint {
+        hint.report(&output_writer);
     }
 
     let duration = start_time.elapsed();
@@ -1266,6 +1304,11 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         std::panic::resume_unwind(panic);
     }
 
+    // Read once every file is linted: by then each flavor has been resolved.
+    let site_config_sources = config_groups
+        .iter()
+        .flat_map(|group| group.config.site_config_sources())
+        .collect();
     CheckRunOutcome {
         has_issues,
         has_warnings,
@@ -1274,6 +1317,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         had_tool_error,
         config_warning,
         reads_editorconfig,
+        site_config_sources,
     }
 }
 

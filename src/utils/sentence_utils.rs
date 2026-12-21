@@ -10,7 +10,9 @@
 //! - Closing quote detection (straight and curly)
 //! - Both forward-looking (reflow) and backward-looking (MD064) sentence detection
 
-use std::collections::HashSet;
+use crate::utils::header_id_utils::is_backslash_escaped;
+use pulldown_cmark::{Event, Parser, TagEnd};
+use std::collections::{HashMap, HashSet};
 
 /// Default abbreviations that should NOT be treated as sentence endings.
 ///
@@ -28,9 +30,16 @@ const DEFAULT_ABBREVIATIONS: &[&str] = &[
     "vs", "fig", "no", "vol", "ch", "sec", "al", "esp", "incl", "approx",
 ];
 
+/// Default abbreviations that name a numbered thing (`No. 5`, `Fig. 3`). Written
+/// in capitals they are read as acronyms (`NO.` as a refusal), unless a number
+/// follows, as in patent and legal text.
+const NUMBERED_REFERENCE_ABBREVIATIONS: &[&str] = &["no", "fig", "sec", "vol", "ch", "approx"];
+
 /// Page, equation, part, and approximate-date references need a following
 /// number. Without that context, `p.` can be a variable, `pt.` a font-size
-/// unit, and `CA.` a state abbreviation at the end of a sentence.
+/// unit, and `CA.` a state abbreviation at the end of a sentence. The same
+/// evidence keeps the all-caps form of a numbered-reference default
+/// (`FIG. 3`, `NO. 5`) from ending a sentence.
 pub fn text_ends_with_numbered_abbreviation(text: &str, following: &str) -> bool {
     let Some(before_period) = text.strip_suffix('.') else {
         return false;
@@ -40,7 +49,10 @@ pub fn text_ends_with_numbered_abbreviation(text: &str, following: &str) -> bool
         .next_back()
         .unwrap_or("")
         .trim_start_matches(|c: char| !c.is_alphanumeric());
-    if !matches!(word.to_ascii_lowercase().as_str(), "p" | "pp" | "eq" | "pt" | "ca") {
+    let lower = word.to_ascii_lowercase();
+    let needs_number = matches!(lower.as_str(), "p" | "pp" | "eq" | "pt" | "ca")
+        || (NUMBERED_REFERENCE_ABBREVIATIONS.contains(&lower.as_str()) && is_acronym_form(word));
+    if !needs_number {
         return false;
     }
     following
@@ -48,19 +60,60 @@ pub fn text_ends_with_numbered_abbreviation(text: &str, following: &str) -> bool
         .starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Get the effective abbreviations set based on custom additions
-/// All abbreviations are normalized to lowercase for case-insensitive matching
-/// Custom abbreviations are always merged with built-in defaults
-pub fn get_abbreviations(custom: &Option<Vec<String>>) -> HashSet<String> {
-    let mut abbreviations: HashSet<String> = DEFAULT_ABBREVIATIONS.iter().map(|s| s.to_lowercase()).collect();
+/// The abbreviations that keep a period from ending a sentence.
+///
+/// Built-in entries are read as abbreviations unless the word is written as an
+/// acronym: two or more letters, all uppercase, optionally with a trailing
+/// lowercase `s` for a plural (`MR`, `MRS`, `NO`, `MRs`). `Mr.` and `mr.` are the
+/// title, `MR.` is a merge request. Entries a user configures keep matching
+/// without regard to case, so adding `MR` makes `MR.` an abbreviation.
+#[derive(Debug, Clone, Default)]
+pub struct Abbreviations {
+    builtin: HashSet<String>,
+    custom: HashSet<String>,
+}
 
-    // Always extend defaults with custom abbreviations
-    // Strip any trailing periods and normalize to lowercase for consistent matching
+impl Abbreviations {
+    /// A set whose entries all match without regard to case.
+    pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            builtin: HashSet::new(),
+            custom: words.into_iter().map(str::to_lowercase).collect(),
+        }
+    }
+
+    /// Whether `word` (without its trailing period) is one of the abbreviations.
+    pub fn matches(&self, word: &str) -> bool {
+        let lower = word.to_lowercase();
+        self.custom.contains(&lower) || (self.builtin.contains(&lower) && !is_acronym_form(word))
+    }
+}
+
+/// Whether `word` is written as an acronym: two or more letters, all uppercase,
+/// with at most one trailing lowercase `s` for the plural.
+fn is_acronym_form(word: &str) -> bool {
+    let letters = match word.strip_suffix('s') {
+        Some(stem) if stem.chars().next_back().is_some_and(char::is_uppercase) => stem,
+        _ => word,
+    };
+    letters.chars().count() >= 2 && letters.chars().all(char::is_uppercase)
+}
+
+/// Get the effective abbreviations based on custom additions.
+/// Custom abbreviations are always merged with the built-in defaults and
+/// normalized to lowercase for case-insensitive matching.
+pub fn get_abbreviations(custom: &Option<Vec<String>>) -> Abbreviations {
+    let mut abbreviations = Abbreviations {
+        builtin: DEFAULT_ABBREVIATIONS.iter().map(|s| s.to_lowercase()).collect(),
+        custom: HashSet::new(),
+    };
+
+    // Strip any trailing periods so `Dr` and `Dr.` are the same entry
     if let Some(custom_list) = custom {
         for abbr in custom_list {
             let normalized = abbr.trim_end_matches('.').to_lowercase();
             if !normalized.is_empty() {
-                abbreviations.insert(normalized);
+                abbreviations.custom.insert(normalized);
             }
         }
     }
@@ -80,7 +133,7 @@ pub fn get_abbreviations(custom: &Option<Vec<String>>) -> HashSet<String> {
 ///   - "Dr?" -> false (question, not abbreviation)
 ///   - "paradigms." -> false (not in abbreviation list)
 ///   - "paradigms?" -> false (question mark, not abbreviation)
-pub fn text_ends_with_abbreviation(text: &str, abbreviations: &HashSet<String>) -> bool {
+pub fn text_ends_with_abbreviation(text: &str, abbreviations: &Abbreviations) -> bool {
     // Only check if text ends with a period (abbreviations require periods)
     if !text.ends_with('.') {
         return false;
@@ -90,7 +143,7 @@ pub fn text_ends_with_abbreviation(text: &str, abbreviations: &HashSet<String>) 
     let without_period = text.trim_end_matches('.');
 
     // Get the last word by splitting on whitespace
-    let last_word = without_period.split_whitespace().last().unwrap_or("");
+    let last_word = without_period.split_whitespace().next_back().unwrap_or("");
 
     if last_word.is_empty() {
         return false;
@@ -101,7 +154,7 @@ pub fn text_ends_with_abbreviation(text: &str, abbreviations: &HashSet<String>) 
     let stripped = last_word.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '.');
 
     // Check the full stripped word first (covers simple cases like "Dr.", "Prof.")
-    if abbreviations.contains(&stripped.to_lowercase()) {
+    if abbreviations.matches(stripped) {
         return true;
     }
 
@@ -111,7 +164,7 @@ pub fn text_ends_with_abbreviation(text: &str, abbreviations: &HashSet<String>) 
         && !after_hyphen.is_empty()
         && after_hyphen != stripped
     {
-        return abbreviations.contains(&after_hyphen.to_lowercase());
+        return abbreviations.matches(after_hyphen);
     }
 
     false
@@ -188,10 +241,148 @@ pub fn is_cjk_char(c: char) -> bool {
     )
 }
 
-/// Check if a character is closing punctuation that can follow sentence-ending punctuation
-/// This includes closing quotes, parentheses, and brackets
-fn is_trailing_close_punctuation(c: char) -> bool {
-    is_closing_quote(c) || is_ascii_closing_bracket(c)
+/// Whether the visible end of a sentence can take two spaces after Latin punctuation.
+pub(crate) fn ends_with_latin_sentence_punctuation(text: &str) -> bool {
+    if text.ends_with(['!', '?']) || text.ends_with("...") {
+        return true;
+    }
+    let Some(word) = text.strip_suffix('.') else {
+        return false;
+    };
+    if word.ends_with('\\') {
+        return !is_backslash_escaped(text, word.len());
+    }
+    word.chars().next_back().is_some_and(|c| !c.is_whitespace() && c != '.')
+}
+
+/// Whether a character can appear in an emphasis or strikethrough delimiter.
+pub fn is_closing_emphasis(c: char) -> bool {
+    matches!(c, '*' | '_' | '~')
+}
+
+/// Markdown delimiter runs indexed by their exclusive end byte, in source coordinates.
+#[derive(Default)]
+pub(crate) struct SentenceEmphasis {
+    openers: HashMap<usize, usize>,
+    closers: HashMap<usize, usize>,
+}
+
+impl SentenceEmphasis {
+    /// Most gaps follow ordinary text. Only a delimiter after the punctuation,
+    /// or directly before a capital initial, can change their classification.
+    pub(crate) fn needs_index(prefix: &str) -> bool {
+        let bare = prefix.trim_end_matches(|c| is_closing_quote(c) || is_closing_bracket(c));
+        bare.ends_with(is_closing_emphasis)
+            || bare.strip_suffix('.').is_some_and(|word| {
+                word.as_bytes().last().is_some_and(u8::is_ascii_uppercase)
+                    && word[..word.len() - 1].ends_with(is_closing_emphasis)
+            })
+    }
+
+    pub(crate) fn for_prefix<'a>(prefix: &str, load: impl FnOnce() -> &'a Self) -> &'a Self {
+        static EMPTY: std::sync::LazyLock<SentenceEmphasis> = std::sync::LazyLock::new(SentenceEmphasis::default);
+        if Self::needs_index(prefix) { load() } else { &EMPTY }
+    }
+
+    pub(crate) fn add_span(&mut self, start: usize, end: usize, width: usize) {
+        self.openers.insert(start + width, start);
+        self.closers.insert(end, end - width);
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
+        let mut index = Self::default();
+        index.add_source(text, |i| i, |_, _| true);
+        index
+    }
+
+    pub(crate) fn add_source(
+        &mut self,
+        text: &str,
+        original: impl Fn(usize) -> usize,
+        accept: impl Fn(usize, usize) -> bool,
+    ) {
+        if text.contains(is_closing_emphasis) {
+            let options = crate::utils::parser_options::rumdl_parser_options_for(text);
+            self.add_parsed_source(text, Parser::new_ext(text, options), original, accept);
+        }
+    }
+
+    pub(crate) fn add_parsed_source<'a>(
+        &mut self,
+        text: &'a str,
+        parser: Parser<'a, impl pulldown_cmark::BrokenLinkCallback<'a>>,
+        original: impl Fn(usize) -> usize,
+        accept: impl Fn(usize, usize) -> bool,
+    ) {
+        for (event, range) in parser.into_offset_iter() {
+            let width = match event {
+                Event::End(TagEnd::Emphasis) => 1,
+                Event::End(TagEnd::Strong) => 2,
+                Event::End(TagEnd::Strikethrough) if text[range.clone()].starts_with("~~") => 2,
+                // With the subscript extension enabled, a matched single tilde is a subscript.
+                Event::End(TagEnd::Strikethrough | TagEnd::Subscript) => 1,
+                _ => continue,
+            };
+            let (start, end) = (original(range.start), original(range.end));
+            if accept(start, end) {
+                self.add_span(start, end, width);
+            }
+        }
+    }
+
+    /// Return the prefix ending at the visible punctuation and whether a parsed
+    /// emphasis closer was consumed. Stacked closers can interleave with quotes.
+    fn trim_closers<'a>(&self, mut prefix: &'a str, bracket: fn(char) -> bool) -> (&'a str, bool) {
+        let mut emphasis = false;
+        loop {
+            prefix = prefix.trim_end_matches(|c| is_closing_quote(c) || bracket(c));
+            let Some(&start) = self.closers.get(&prefix.len()) else {
+                return (prefix, emphasis);
+            };
+            emphasis = true;
+            prefix = &prefix[..start];
+        }
+    }
+
+    /// Ordinary Latin joins already come from the sentence splitter. When
+    /// punctuation is inside markup, also check its visible token for an initial
+    /// or abbreviation before adding a second space.
+    pub(crate) fn latin_join(&self, source: &str, gap: usize, abbreviations: &Abbreviations) -> bool {
+        let (bare, marked) = self.trim_closers(&source[..gap], is_closing_bracket);
+        ends_with_latin_sentence_punctuation(bare)
+            && (!marked || !self.ends_in_short_form(bare, &source[gap..], abbreviations))
+    }
+
+    pub(crate) fn allows_double_space(&self, source: &str, gap: usize, abbreviations: &Abbreviations) -> bool {
+        let Some(prefix) = source.get(..gap) else { return false };
+        let (bare, _) = self.trim_closers(prefix, is_ascii_closing_bracket);
+        self.is_sentence_end(bare, &source[gap..], abbreviations)
+    }
+
+    fn is_sentence_end(&self, bare: &str, following: &str, abbreviations: &Abbreviations) -> bool {
+        bare.ends_with(is_cjk_sentence_ending)
+            || (ends_with_latin_sentence_punctuation(bare) && !self.ends_in_short_form(bare, following, abbreviations))
+    }
+
+    fn ends_in_short_form(&self, bare: &str, following: &str, abbreviations: &Abbreviations) -> bool {
+        let Some(word) = bare.strip_suffix('.') else {
+            return false;
+        };
+        if bare.ends_with("...") {
+            return false;
+        }
+        if text_ends_with_abbreviation(bare, abbreviations) || text_ends_with_numbered_abbreviation(bare, following) {
+            return true;
+        }
+        if !word.as_bytes().last().is_some_and(u8::is_ascii_uppercase) {
+            return false;
+        }
+        let mut preceding = &word[..word.len() - 1];
+        while let Some(&start) = self.openers.get(&preceding.len()) {
+            preceding = &preceding[..start];
+        }
+        preceding.is_empty() || preceding.ends_with(char::is_whitespace)
+    }
 }
 
 /// Check if multiple spaces occur immediately after sentence-ending punctuation.
@@ -205,124 +396,23 @@ fn is_trailing_close_punctuation(c: char) -> bool {
 /// - With closing quotes: `."`, `!"`, `?"`, `.'`, `!'`, `?'`, `."`, `?"`, `!"`
 /// - With closing parenthesis: `.)`, `!)`, `?)`
 /// - With closing bracket: `.]`, `!]`, `?]`
+/// - With closing emphasis: `.*`, `.**`, `!_`, `?__`, `.~~`
 /// - Ellipsis: `...`
-/// - Combinations: `.")`  (quote then paren), `?')`
+/// - Combinations: `.")`  (quote then paren), `?')`, `."**`
 ///
 /// Does NOT treat as sentence ending:
 /// - Abbreviations: `Dr.`, `Mr.`, `Prof.`, etc. (when detectable)
 /// - Single letters followed by period: `A.` (likely initials or list markers)
 pub fn is_after_sentence_ending(text: &str, match_start: usize) -> bool {
-    is_after_sentence_ending_with_abbreviations(text, match_start, &get_abbreviations(&None))
-}
-
-/// Check if multiple spaces occur immediately after sentence-ending punctuation,
-/// with a custom abbreviations set.
-///
-/// Note: `match_start` is a byte position (from regex). This function handles
-/// multi-byte UTF-8 characters correctly by working with character iterators.
-pub(crate) fn is_after_sentence_ending_with_abbreviations(
-    text: &str,
-    match_start: usize,
-    abbreviations: &HashSet<String>,
-) -> bool {
-    if match_start == 0 || match_start > text.len() {
+    let Some(prefix) = text.get(..match_start) else {
         return false;
-    }
-
-    // Safely get the portion of the text before the spaces
-    // match_start is a byte position, so we need to ensure it's a valid char boundary
-    let Some(before) = text.get(..match_start) else {
-        return false; // Invalid byte position
     };
-
-    // Collect chars for iteration (we need random access for some checks)
-    let chars: Vec<char> = before.chars().collect();
-    if chars.is_empty() {
-        return false;
-    }
-
-    let mut idx = chars.len() - 1;
-
-    // Skip through any trailing closing punctuation (quotes, parens, brackets)
-    // These can appear after the sentence-ending punctuation
-    // e.g., `sentence."  Next` or `sentence.)  Next` or `sentence.")`
-    while idx > 0 && is_trailing_close_punctuation(chars[idx]) {
-        idx -= 1;
-    }
-
-    // Now check if we're at sentence-ending punctuation
-    let current = chars[idx];
-
-    // Check for CJK sentence-ending punctuation
-    if is_cjk_sentence_ending(current) {
-        return true;
-    }
-
-    // Direct sentence-ending punctuation (! and ?)
-    if current == '!' || current == '?' {
-        return true;
-    }
-
-    // Period - need more careful handling
-    if current == '.' {
-        // Check for ellipsis (...) - always a valid sentence ending
-        if idx >= 2 && chars[idx - 1] == '.' && chars[idx - 2] == '.' {
-            return true;
-        }
-
-        // Build the text before the period by collecting chars up to idx
-        // (not including the period itself)
-        let text_before_period: String = chars[..idx].iter().collect();
-
-        // Check if this is an abbreviation
-        let before_period = format!("{text_before_period}.");
-        if text_ends_with_abbreviation(&before_period, abbreviations)
-            || text_ends_with_numbered_abbreviation(&before_period, &text[match_start..])
-        {
-            return false;
-        }
-
-        // Check what comes before the period
-        if idx > 0 {
-            let prev = chars[idx - 1];
-
-            // Single letter before period - likely initial or list marker, not sentence
-            // e.g., "A." "B." but allow "a." at end of sentence
-            if prev.is_ascii_uppercase() {
-                // Check if it's preceded by whitespace or start of text (isolated initial)
-                if idx >= 2 {
-                    if chars[idx - 2].is_whitespace() {
-                        // "word A." - isolated initial, not sentence ending
-                        return false;
-                    }
-                } else {
-                    // "A." at start - not a sentence ending
-                    return false;
-                }
-            }
-
-            // If previous char is alphanumeric, closing quote/paren, or markdown inline delimiters, treat as sentence end
-            // Markdown inline elements that can end before punctuation:
-            // - `)` `]` - links, images, footnote refs
-            // - `` ` `` - inline code
-            // - `*` `_` - emphasis/bold
-            // - `~` - strikethrough
-            // - `=` - highlight (extended markdown)
-            // - `^` - superscript (extended markdown)
-            if prev.is_alphanumeric()
-                || is_closing_quote(prev)
-                || matches!(prev, ')' | ']' | '`' | '*' | '_' | '~' | '=' | '^')
-                || is_cjk_char(prev)
-            {
-                return true;
-            }
-        }
-
-        // Period at start or after non-word char - not a sentence ending
-        return false;
-    }
-
-    false
+    let index = std::cell::OnceCell::new();
+    SentenceEmphasis::for_prefix(prefix, || index.get_or_init(|| SentenceEmphasis::parse(text))).allows_double_space(
+        text,
+        match_start,
+        &get_abbreviations(&None),
+    )
 }
 
 #[cfg(test)]
@@ -334,12 +424,12 @@ mod tests {
     #[test]
     fn test_get_abbreviations_default() {
         let abbrevs = get_abbreviations(&None);
-        assert!(abbrevs.contains("dr"));
-        assert!(abbrevs.contains("mr"));
-        assert!(abbrevs.contains("prof"));
-        assert!(abbrevs.contains("i.e"));
-        assert!(abbrevs.contains("e.g"));
-        assert!(abbrevs.contains("st"));
+        assert!(abbrevs.matches("dr"));
+        assert!(abbrevs.matches("mr"));
+        assert!(abbrevs.matches("prof"));
+        assert!(abbrevs.matches("i.e"));
+        assert!(abbrevs.matches("e.g"));
+        assert!(abbrevs.matches("st"));
     }
 
     #[test]
@@ -366,14 +456,106 @@ mod tests {
     }
 
     #[test]
+    fn test_all_caps_words_are_not_default_abbreviations() {
+        let abbrevs = get_abbreviations(&None);
+        for text in [
+            "MR.",
+            "MRS.",
+            "MRs.",
+            "DR.",
+            "DRs.",
+            "NO.",
+            "VS.",
+            "ST.",
+            "AL.",
+            "FIG.",
+            "Open an MR.",
+            "Wrangell-ST.",
+            "(MR.",
+        ] {
+            assert!(!text_ends_with_abbreviation(text, &abbrevs), "{text}");
+        }
+        for text in [
+            "Mr.",
+            "mr.",
+            "Mrs.",
+            "mrs.",
+            "Dr.",
+            "dR.",
+            "Fig.",
+            "Vs.",
+            "St.",
+            "e.g.",
+            "E.G.",
+            "I.E.",
+            "i.e.",
+            "(e.g.",
+            "Wrangell-St.",
+            "Open an Mr.",
+        ] {
+            assert!(text_ends_with_abbreviation(text, &abbrevs), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_custom_abbreviations_match_without_regard_to_case() {
+        let abbrevs = get_abbreviations(&Some(vec!["MR".to_string(), "Corp.".to_string()]));
+        for text in ["MR.", "Mr.", "mr.", "CORP.", "Corp.", "corp."] {
+            assert!(text_ends_with_abbreviation(text, &abbrevs), "{text}");
+        }
+        // `MRs` is the plural of `MR`, not the entry `mr`.
+        assert!(!text_ends_with_abbreviation("MRs.", &abbrevs));
+        // A user entry for a built-in word restores the all-caps form.
+        let abbrevs = get_abbreviations(&Some(vec!["no".to_string()]));
+        assert!(text_ends_with_abbreviation("NO.", &abbrevs));
+        assert!(!text_ends_with_abbreviation("DR.", &abbrevs));
+    }
+
+    #[test]
+    fn test_all_caps_numbered_references_need_a_following_number() {
+        for (text, following, expected) in [
+            ("See FIG.", " 3 shows", true),
+            ("See FIG.", "\n3 shows", true),
+            ("Case NO.", " 5 was", true),
+            ("SEC.", " 230", true),
+            ("VOL.", " *2*", true),
+            ("I said NO.", " Then left.", false),
+            ("See FIG.", " Three shows", false),
+            ("DR.", " 5", false),
+            ("ST.", " 5", false),
+            ("MR.", " 5", false),
+            // Mixed case is already a plain abbreviation.
+            ("See Fig.", " Three", false),
+        ] {
+            assert_eq!(
+                text_ends_with_numbered_abbreviation(text, following),
+                expected,
+                "{text}{following}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_acronym_form() {
+        for word in ["MR", "MRS", "MRs", "NO", "ÉC", "ÉCs"] {
+            assert!(is_acronym_form(word), "{word}");
+        }
+        for word in [
+            "Mr", "mr", "Mrs", "mrs", "M", "Ms", "s", "i.e", "E.G", "MR2", "MrS", "Drs", "",
+        ] {
+            assert!(!is_acronym_form(word), "{word}");
+        }
+    }
+
+    #[test]
     fn test_get_abbreviations_custom() {
         let custom = Some(vec!["Corp".to_string(), "Ltd.".to_string()]);
         let abbrevs = get_abbreviations(&custom);
         // Should include defaults
-        assert!(abbrevs.contains("dr"));
+        assert!(abbrevs.matches("dr"));
         // Should include custom (normalized)
-        assert!(abbrevs.contains("corp"));
-        assert!(abbrevs.contains("ltd"));
+        assert!(abbrevs.matches("corp"));
+        assert!(abbrevs.matches("ltd"));
     }
 
     #[test]
@@ -644,6 +826,47 @@ mod tests {
 
         // Underscore bold
         assert!(is_after_sentence_ending("The word is __critical__.  Next", 25));
+    }
+
+    #[test]
+    fn test_after_sentence_ending_inside_emphasis() {
+        let ends_sentence = |text: &str| is_after_sentence_ending(text, text.find("  ").unwrap());
+        assert!(ends_sentence("**Built to last.**  Next"));
+        assert!(ends_sentence("__Built to last.__  Next"));
+        assert!(ends_sentence("*Built to last.*  Next"));
+        assert!(ends_sentence("_Really?_  Next"));
+        assert!(ends_sentence("~~Wrong!~~  Next"));
+        assert!(ends_sentence("***Both.***  Next"));
+        assert!(ends_sentence("**He said \"Yes.\"**  Next"));
+        assert!(ends_sentence("(**See below.**)  Next"));
+
+        // No sentence ends inside these spans
+        assert!(!ends_sentence("**Note:**  Next"));
+        assert!(!ends_sentence("**bold**  word"));
+        assert!(!ends_sentence("Ask **Dr.**  Smith"));
+        assert!(!ends_sentence("**  Next"));
+    }
+
+    #[test]
+    fn sentence_spacing_formatting_and_literal_controls() {
+        for (text, expected) in [
+            ("Use log.*  to match", false),
+            ("Ask John **A.**  Smith", false),
+            ("Ask John _A._  Smith", false),
+            ("Built **to last.**  Next", true),
+            ("Built **to\nlast.**  Next", true),
+            ("***Done.***  Next", true),
+            ("~~Wrong!~~  Next", true),
+            ("~Wrong!~  Next", true),
+            ("**日本語。**  次", true),
+            ("Ask **Dr.**  Smith", false),
+        ] {
+            assert_eq!(
+                is_after_sentence_ending(text, text.find("  ").unwrap()),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]

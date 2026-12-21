@@ -85,6 +85,262 @@ pub enum MarkdownContent {
     Span,
 }
 
+/// kramdown's `HTML_SPAN_ELEMENTS`: every other element that opens a line opens
+/// block HTML.
+const KRAMDOWN_SPAN_ELEMENTS: &[&str] = &[
+    "a", "abbr", "acronym", "b", "big", "bdo", "br", "button", "cite", "code", "del", "dfn", "em", "i", "img", "input",
+    "ins", "kbd", "label", "mark", "option", "q", "rb", "rbc", "rp", "rt", "rtc", "ruby", "samp", "select", "small",
+    "span", "strong", "sub", "sup", "time", "tt", "u", "var",
+];
+
+/// The renderer whose reading of block HTML `raw_block_lines` follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HtmlBlockReader {
+    /// Python-Markdown: a block-level element opens block HTML.
+    PythonMarkdown,
+    /// kramdown: any element but a span-level one opens block HTML.
+    Kramdown,
+}
+
+/// Lines hidden from block extensions by Python-Markdown's HTML preprocessor,
+/// or kept raw by kramdown's block HTML parser.
+/// CommonMark supplies genuine block starts, excluding tags written as code.
+/// An element keeps its content mode across blank lines until its closing tag.
+/// A raw parent also keeps its descendants raw.
+pub(crate) fn raw_block_lines(
+    lines: &[&str],
+    fenced: &std::collections::BTreeSet<usize>,
+    reader: HtmlBlockReader,
+) -> Vec<bool> {
+    use super::header_id_utils::{HTML_TAG_ATTRIBUTES_PATTERN, HTML_TAG_NAME_PATTERN};
+    use pulldown_cmark::{Event, Parser, Tag};
+    use std::sync::LazyLock;
+
+    // kramdown ends an element only at a bare end tag. Python's HTMLParser reads
+    // any end tag whose name ends at a space, `/` or `>`, up to the next `>`.
+    fn tag_pattern(end: &str) -> regex::Regex {
+        let open = format!(r"<({HTML_TAG_NAME_PATTERN}){HTML_TAG_ATTRIBUTES_PATTERN}\s*/?>");
+        regex::Regex::new(&format!(
+            r"(?s:<!--.*?(?:-->|\z)|<!\[CDATA\[.*?\]\]>|<\?.*?\?>)|</({HTML_TAG_NAME_PATTERN}){end}|{open}"
+        ))
+        .unwrap()
+    }
+    static KRAMDOWN_TAG: LazyLock<regex::Regex> = LazyLock::new(|| tag_pattern(r"\s*>"));
+    static PYTHON_MARKDOWN_TAG: LazyLock<regex::Regex> = LazyLock::new(|| tag_pattern(r"(?:[\t\n\x0C\r /][^>]*)?>"));
+    let tag_regex: &regex::Regex = match reader {
+        HtmlBlockReader::PythonMarkdown => &PYTHON_MARKDOWN_TAG,
+        HtmlBlockReader::Kramdown => &KRAMDOWN_TAG,
+    };
+
+    static SCRIPT_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)</script\s*>").unwrap());
+    static STYLE_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)</style\s*>").unwrap());
+
+    let mut raw = vec![false; lines.len()];
+    let source = lines.join("\n");
+    let starts: Vec<_> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_at = |offset| starts.partition_point(|&start| start <= offset) - 1;
+    let blocks: Vec<_> = Parser::new(&source)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_)).then_some(range)
+        })
+        .collect();
+    // A SuperFence inside a markdown-enabled HTML block is a code sample even
+    // where CommonMark returns one HTML event for the wrapper and its contents.
+    let mut visible = source.into_bytes();
+    for &i in fenced {
+        let end = starts.get(i + 1).copied().map_or(visible.len(), |next| next - 1);
+        visible[starts[i]..end].fill(b' ');
+    }
+    let source = String::from_utf8(visible).unwrap();
+    let mut elements: Vec<(&str, bool)> = Vec::new();
+    let mut raw_from = None;
+    let mut tail_line = None;
+    let mut cursor = 0;
+    let mut blocks = blocks.into_iter().peekable();
+    while cursor < source.len() {
+        // Inside raw HTML the HTML preprocessor reads tags even on lines that
+        // CommonMark calls indented code. Outside it, parser spans exclude code.
+        let limit = if raw_from.is_some() {
+            source.len()
+        } else {
+            while blocks.next_if(|range| range.end <= cursor).is_some() {}
+            let Some(range) = blocks.peek() else { break };
+            cursor = cursor.max(range.start);
+            range.end
+        };
+        let Some(cap) = tag_regex.captures_at(&source[..limit], cursor) else {
+            cursor = limit;
+            continue;
+        };
+        let tag = cap.get(0).unwrap();
+        let start = tag.start();
+        let first = line_at(start);
+        let end = tag.end();
+        cursor = end;
+        let last = line_at(end - 1);
+        // HTML is extracted before lists are parsed. At most three physical
+        // spaces precede a root tag, unless a block just closed on this line.
+        let prefix = &source[starts[first]..start];
+        let at_margin = tail_line == Some(first) || (prefix.len() <= 3 && prefix.bytes().all(|b| b == b' '));
+        if tag.as_str().starts_with("<!--") || tag.as_str().starts_with("<![CDATA[") || tag.as_str().starts_with("<?") {
+            // Comments, CDATA and processing instructions are stashed only
+            // where a block could start; elsewhere they stay in the text and do
+            // not end the list item that holds them. Inside a raw element the
+            // element's own range already covers them.
+            if at_margin {
+                raw[first..=last].fill(true);
+            }
+            continue;
+        }
+        if let Some(name) = cap.get(1) {
+            if let Some(open) = elements
+                .iter()
+                .rposition(|(tag, _)| tag.eq_ignore_ascii_case(name.as_str()))
+            {
+                elements.truncate(open);
+                if elements.is_empty() {
+                    tail_line = Some(last);
+                }
+            }
+        } else {
+            let name = cap.get(2).unwrap().as_str();
+            let lower = name.to_ascii_lowercase();
+            let opens_block = match reader {
+                HtmlBlockReader::PythonMarkdown => {
+                    MARKDOWN_ATTRIBUTE_ELEMENTS.contains(&lower.as_str())
+                        || matches!(
+                            lower.as_str(),
+                            "canvas" | "math" | "option" | "pre" | "script" | "style" | "textarea"
+                        )
+                }
+                HtmlBlockReader::Kramdown => !KRAMDOWN_SPAN_ELEMENTS.contains(&lower.as_str()),
+            };
+            if !opens_block || tag.as_str().ends_with("/>") || (!at_margin && raw_from.is_none()) {
+                continue;
+            }
+            // A void element holds no content, so it keeps only its own lines raw.
+            if super::html_elements::is_void_element(&lower) {
+                raw[first..=last].fill(true);
+                if elements.is_empty() {
+                    tail_line = Some(last);
+                }
+                continue;
+            }
+            // HTMLParser treats script and style contents as character data.
+            // A quoted tag or comment inside one cannot change the element stack.
+            if let Some(closer) = match lower.as_str() {
+                "script" => Some(&*SCRIPT_END),
+                "style" => Some(&*STYLE_END),
+                _ => None,
+            } {
+                let close = closer.find_at(&source, end);
+                cursor = close.map_or(source.len(), |close| close.end());
+                if elements.is_empty() && close.is_some() {
+                    tail_line = Some(line_at(cursor - 1));
+                }
+                raw[first..=line_at(cursor - 1)].fill(true);
+                continue;
+            }
+            let span_by_default = matches!(
+                lower.as_str(),
+                "address"
+                    | "dd"
+                    | "dt"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "legend"
+                    | "li"
+                    | "p"
+                    | "summary"
+                    | "td"
+                    | "th"
+            );
+            let allow = MARKDOWN_ATTRIBUTE_ELEMENTS.contains(&lower.as_str())
+                && super::html_elements::extract_attribute_with_range(tag.as_str(), "markdown").is_some_and(
+                    |(value, range)| {
+                        let bare =
+                            value.is_empty() && !matches!(tag.as_str().as_bytes().get(range.start), Some(b'\'' | b'"'));
+                        value == "block" || (!span_by_default && (bare || matches!(value.as_str(), "1" | "markdown")))
+                    },
+                );
+            elements.push((name, !allow || raw_from.is_some()));
+            raw[first..=last].fill(true);
+        }
+        if elements.last().is_some_and(|(_, hidden)| *hidden) {
+            raw_from.get_or_insert(first);
+        } else if let Some(start) = raw_from.take() {
+            raw[start..=last].fill(true);
+        }
+    }
+    if let Some(start) = raw_from {
+        raw[start..].fill(true);
+    }
+    raw
+}
+
+/// Project a line inside a Markdown-enabled element for inline parsing.
+/// Use blank lines for block boundaries and preserve every byte offset,
+/// including when a closing tag and the next opener share a line.
+pub(crate) fn inline_source<'a>(mut line: &'a str, stack: &mut Vec<String>) -> std::borrow::Cow<'a, str> {
+    use super::html_block::{TYPE_1_BLOCK_ELEMENTS, complete_tag_len};
+    use std::borrow::Cow;
+
+    if !line.contains('<') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    while !line.is_empty() {
+        let trimmed = line.trim_start();
+        if let Some(end) = complete_tag_len(trimmed) {
+            let name = trimmed[1..end]
+                .trim_start_matches('/')
+                .split([' ', '\t', '/', '>'])
+                .next()
+                .unwrap()
+                .to_ascii_lowercase();
+            if MARKDOWN_ATTRIBUTE_ELEMENTS.contains(&name.as_str()) {
+                if trimmed.starts_with("</") {
+                    if stack.last() == Some(&name) {
+                        stack.pop();
+                    }
+                } else if !trimmed[..end].ends_with("/>") {
+                    stack.push(name);
+                }
+                let rest = trimmed[end..].trim_start();
+                out.extend(std::iter::repeat_n('\n', line.len() - rest.len()));
+                line = rest;
+                continue;
+            }
+            // A standalone inline tag must neither start a raw HTML block
+            // nor introduce a blank line in a multiline code span.
+            if !TYPE_1_BLOCK_ELEMENTS.contains(&name.as_str()) && trimmed[end..].trim().is_empty() {
+                out.extend(std::iter::repeat_n('x', line.len()));
+                break;
+            }
+        }
+        let close = stack.last().and_then(|tag| {
+            line.match_indices("</").find_map(|(i, _)| {
+                let tail = &line[i + 2..];
+                (tail.get(..tag.len())?.eq_ignore_ascii_case(tag)
+                    && tail[tag.len()..].trim_start().starts_with('>')
+                    && complete_tag_len(&line[i..]).is_some())
+                .then_some(i)
+            })
+        });
+        let end = close.unwrap_or(line.len());
+        out.push_str(&line[..end]);
+        line = &line[end..];
+    }
+    Cow::Owned(out)
+}
+
 /// Whether the line holds nothing but the opening tag of an element that declares
 /// block Markdown content, so the content starts on the next line.
 pub fn opens_markdown_block_alone(line: &str) -> bool {
@@ -714,5 +970,161 @@ mod tests {
         // Should work fresh after reset
         tracker.process_line("<section markdown>");
         assert!(tracker.is_inside());
+    }
+
+    fn raw_lines_of(doc: &str) -> Vec<bool> {
+        let lines: Vec<&str> = doc.lines().collect();
+        raw_block_lines(
+            &lines,
+            &std::collections::BTreeSet::new(),
+            HtmlBlockReader::PythonMarkdown,
+        )
+    }
+
+    const STANDALONE: [&str; 3] = ["<!-- c -->", "<![CDATA[ x ]]>", "<?php x ?>"];
+
+    #[test]
+    fn comment_cdata_and_pi_indented_four_spaces_in_a_list_item_are_not_raw() {
+        // Python-Markdown stashes them only within three spaces of the margin;
+        // further in they stay text of the list item.
+        for construct in STANDALONE {
+            let doc = format!("- foo\n\n    {construct}\n    !!! foo\n");
+            assert_eq!(
+                raw_lines_of(&doc),
+                vec![false; 4],
+                "{construct} indented four spaces stays in the item"
+            );
+        }
+        assert_eq!(
+            raw_lines_of("- foo\n\n    <!--\n    c\n    -->\n    !!! foo\n"),
+            vec![false; 6],
+            "a multi-line comment indented four spaces stays in the item"
+        );
+    }
+
+    #[test]
+    fn comment_cdata_and_pi_within_three_spaces_are_raw() {
+        for construct in STANDALONE {
+            for indent in ["", " ", "   "] {
+                let doc = format!("- foo\n\n{indent}{construct}\n");
+                assert_eq!(
+                    raw_lines_of(&doc),
+                    vec![false, false, true],
+                    "{construct} indented {} spaces is stashed",
+                    indent.len()
+                );
+            }
+        }
+        assert_eq!(
+            raw_lines_of("para\n\n<!--\n    c\n-->\ntext\n"),
+            vec![false, false, true, true, true, false],
+            "every line of a multi-line comment at the margin is raw"
+        );
+    }
+
+    #[test]
+    fn element_after_a_comment_on_its_line_is_not_read_as_a_raw_block() {
+        // Python-Markdown keeps a comment inside an unclosed inline element as
+        // text, so the `<div>` after it does not start a raw block and the
+        // admonition below stays visible. Only the comment line is raw.
+        assert_eq!(
+            raw_lines_of("<span>\n<!-- c --></span><div>\n!!! note\n\n    body\n</div>\n"),
+            vec![false, true, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn comment_inside_a_raw_element_is_raw_at_any_indent() {
+        assert_eq!(
+            raw_lines_of("para\n\n<div>\n    <!-- c -->\n    !!! foo\n</div>\n"),
+            vec![false, false, true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn comment_after_text_on_its_line_is_not_raw() {
+        assert_eq!(raw_lines_of("- foo\n\n  text <!-- c -->\n  !!! foo\n"), vec![false; 4]);
+    }
+
+    #[test]
+    fn tags_after_an_unstashed_pi_or_cdata_are_still_read() {
+        // The parser reads only `<?` or `<![` of an unstashed construct as
+        // text, so the `<div>` that follows still opens a raw block.
+        for (open, close) in [("<?pi", "?>"), ("<![CDATA[", "]]>")] {
+            let doc = format!("- a\n\n    {open}\n<div>\n{close}\n!!! note\n</div>\n");
+            assert_eq!(
+                raw_lines_of(&doc),
+                vec![false, false, false, true, true, true, true],
+                "{open} indented four spaces"
+            );
+        }
+    }
+
+    #[test]
+    fn test_raw_block_lines_comments() {
+        let raw = |lines: &[&str]| {
+            raw_block_lines(
+                lines,
+                &std::collections::BTreeSet::new(),
+                HtmlBlockReader::PythonMarkdown,
+            )
+        };
+        // A comment that opens its line is a raw block.
+        assert_eq!(raw(&["<!-- n --> x", "", "<div></div>"]), [true, false, true]);
+        assert_eq!(raw(&["   <?php x ?>", "", "<div></div>"]), [true, false, true]);
+        // Within prose it is inline text.
+        assert_eq!(raw(&["Text <!-- n --> x", "", "<div></div>"]), [false, false, true]);
+        assert_eq!(raw(&["Text <?php x ?> y", "", "<div></div>"]), [false, false, true]);
+        assert_eq!(raw(&["    <!-- n -->", "", "<div></div>"]), [false, false, true]);
+        // A raw element keeps its lines raw, a comment within them included.
+        assert_eq!(raw(&["<div>", "x <!-- n -->", "</div>"]), [true, true, true]);
+    }
+
+    #[test]
+    fn test_raw_block_lines_by_reader() {
+        let raw = |lines: &[&str], reader| raw_block_lines(lines, &std::collections::BTreeSet::new(), reader);
+        // kramdown keeps any element but a span element raw; Python-Markdown
+        // only the block elements it knows.
+        let custom = ["<foo>", "x", "</foo>"];
+        assert_eq!(raw(&custom, HtmlBlockReader::Kramdown), [true, true, true]);
+        assert_eq!(raw(&custom, HtmlBlockReader::PythonMarkdown), [false, false, false]);
+        for reader in [HtmlBlockReader::Kramdown, HtmlBlockReader::PythonMarkdown] {
+            assert_eq!(raw(&["<div>", "x", "</div>"], reader), [true, true, true]);
+            assert_eq!(raw(&["<span>", "x", "</span>"], reader), [false, false, false]);
+        }
+        // Python's HTMLParser ends an element at an end tag with anything after its
+        // name; kramdown only at a bare one.
+        for end in ["</div foo>", "</DIV/>", "</div\t>"] {
+            let lines = ["<div>", "x", end, "", "y"];
+            assert_eq!(
+                raw(&lines, HtmlBlockReader::PythonMarkdown),
+                [true, true, true, false, false],
+                "{end:?}"
+            );
+            if end != "</div\t>" {
+                assert_eq!(raw(&lines, HtmlBlockReader::Kramdown), [true; 5], "{end:?}");
+            }
+        }
+        assert_eq!(
+            raw(&["<div>", "x", "</div", ">", "", "y"], HtmlBlockReader::PythonMarkdown),
+            [true, true, true, true, false, false]
+        );
+        // Python before 3.14 reads script source up to a bare end tag only.
+        assert_eq!(
+            raw(
+                &["<script>", "x", "</script =x>", "", "y"],
+                HtmlBlockReader::PythonMarkdown
+            ),
+            [true; 5]
+        );
+        // A void element holds no content, so only its own lines are raw.
+        for hr in ["<hr>", "<HR class=\"x\">"] {
+            assert_eq!(raw(&[hr, "", "x"], HtmlBlockReader::Kramdown), [true, false, false]);
+            assert_eq!(raw(&[hr, "x"], HtmlBlockReader::Kramdown), [true, false]);
+        }
+        assert_eq!(
+            raw(&["<div>", "<hr>", "x", "</div>", "y"], HtmlBlockReader::Kramdown),
+            [true, true, true, true, false]
+        );
     }
 }

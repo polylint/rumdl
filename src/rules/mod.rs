@@ -4,6 +4,7 @@ pub mod front_matter_utils;
 pub mod heading_utils;
 pub mod strong_style;
 
+mod inline_formatting;
 mod md001_heading_increment;
 mod md003_heading_style;
 pub mod md004_unordered_list_style;
@@ -84,6 +85,13 @@ mod md091_no_markdown_in_html;
 mod md093_no_formatting_in_headings;
 mod md095_link_confusables;
 mod md096_table_sort;
+mod md097_no_formatting_in_table_headers;
+mod md098_blanket_disable;
+mod md099_literal_unicode;
+mod md100_unnecessary_escape;
+mod md101_closing_fence_indent;
+mod md102_link_boundaries;
+mod prose_guard;
 
 pub use code_fence_utils::CodeFenceStyle;
 pub use md001_heading_increment::MD001HeadingIncrement;
@@ -133,9 +141,7 @@ pub use md055_table_pipe_style::MD055TablePipeStyle;
 pub use md056_table_column_count::MD056TableColumnCount;
 pub use md058_blanks_around_tables::MD058BlanksAroundTables;
 pub use md059_link_text::MD059LinkText;
-pub use md060_table_format::ColumnAlign;
-pub use md060_table_format::MD060Config;
-pub use md060_table_format::MD060TableFormat;
+pub use md060_table_format::{ColumnAlign, EmptyCell, MD060Config, MD060TableFormat};
 pub use md061_forbidden_terms::MD061ForbiddenTerms;
 pub use md062_link_destination_whitespace::MD062LinkDestinationWhitespace;
 pub use md063_heading_capitalization::MD063HeadingCapitalization;
@@ -170,6 +176,12 @@ pub use md091_no_markdown_in_html::MD091NoMarkdownInHtml;
 pub use md093_no_formatting_in_headings::MD093NoFormattingInHeadings;
 pub use md095_link_confusables::MD095LinkConfusables;
 pub use md096_table_sort::MD096TableSort;
+pub use md097_no_formatting_in_table_headers::MD097NoFormattingInTableHeaders;
+pub use md098_blanket_disable::MD098BlanketDisable;
+pub use md099_literal_unicode::MD099LiteralUnicode;
+pub use md100_unnecessary_escape::MD100UnnecessaryEscape;
+pub use md101_closing_fence_indent::MD101ClosingFenceIndent;
+pub use md102_link_boundaries::{BoundaryConfig, MD102Config, MD102LinkBoundaries};
 
 mod md012_no_multiple_blanks;
 pub use md012_no_multiple_blanks::MD012NoMultipleBlanks;
@@ -194,7 +206,7 @@ pub use md023_heading_start_left::MD023HeadingStartLeft;
 mod md057_existing_relative_links;
 
 pub use md057_existing_relative_links::{AbsoluteLinksOption, MD057Config, MD057ExistingRelativeLinks};
-pub use md057_existing_relative_links::{DocumentLinks, LinkResolution, LinkResolver};
+pub use md057_existing_relative_links::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
 
 use crate::rule::Rule;
 
@@ -758,6 +770,42 @@ const RULES: &[RuleEntry] = &[
         ctor: MD096TableSort::from_config,
         opt_in: true,
     },
+    RuleEntry {
+        name: "MD097",
+        primary_alias: "no-formatting-in-table-headers",
+        ctor: MD097NoFormattingInTableHeaders::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD098",
+        primary_alias: "blanket-disable",
+        ctor: MD098BlanketDisable::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD099",
+        primary_alias: "literal-unicode",
+        ctor: MD099LiteralUnicode::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD100",
+        primary_alias: "unnecessary-escape",
+        ctor: MD100UnnecessaryEscape::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD101",
+        primary_alias: "closing-fence-indent",
+        ctor: MD101ClosingFenceIndent::from_config,
+        opt_in: false,
+    },
+    RuleEntry {
+        name: "MD102",
+        primary_alias: "link-boundaries",
+        ctor: MD102LinkBoundaries::from_config,
+        opt_in: true,
+    },
 ];
 
 /// Returns all rule instances (including opt-in) for config validation and CLI
@@ -811,13 +859,24 @@ pub fn rules_reconfigured_by_document(
     config: &crate::config::Config,
     content: &str,
 ) -> Vec<Box<dyn Rule>> {
+    rules_reconfigured_by_document_at_path(rules, config, content, None)
+}
+
+/// Resolve the same per-file flavor as linting before interpreting directives.
+pub fn rules_reconfigured_by_document_at_path(
+    rules: &[Box<dyn Rule>],
+    config: &crate::config::Config,
+    content: &str,
+    path: Option<&std::path::Path>,
+) -> Vec<Box<dyn Rule>> {
     // Other inline directives only enable or disable rules. Avoid parsing the
     // document's code ranges when it cannot contain a settings override.
     if !content.contains("configure-file") {
         return Vec::new();
     }
 
-    let inline_config = crate::inline_config::InlineConfig::from_content(content);
+    let flavor = path.map_or_else(|| config.markdown_flavor(), |path| config.get_flavor_for_file(path));
+    let inline_config = crate::inline_config::InlineConfig::from_content_with_flavor(content, flavor);
     if inline_config.get_all_rule_configs().is_empty() {
         return Vec::new();
     }

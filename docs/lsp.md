@@ -35,16 +35,20 @@ The rumdl LSP server provides:
 
 ### Ignoring a single line
 
-Every diagnostic offers an "Ignore *name* (MDxxx) for this line" code action, which
-appends a comment naming the rule:
+The "Ignore *name* (MDxxx) for this line" action appends a comment naming the rule.
 
 ```markdown
-A line you want to keep as it is.<!-- rumdl-disable-line line-length -->
+A line you want to keep as it is. <!-- rumdl-disable-line line-length -->
 ```
 
 The comment uses the rule's readable name, so it says what is being ignored without
 a lookup. Rule IDs work in the same place, so an existing
 `<!-- rumdl-disable-line MD013 -->` keeps working.
+
+The editor skips this action in front matter and code blocks, including the
+opening and closing fences. It also skips lines that end inside a multiline
+code span or already have a line suppression comment. On the line that closes
+a code span, the editor can append the comment after the backticks.
 
 ### Inline config diagnostics
 
@@ -125,6 +129,44 @@ titles stay as written, and a link to `#setup-guide` or to another file's
 anchors of the later ones (`#setup-1`, `#setup-2`) can move, and links to them
 are updated too. A rename is refused when the new name gives the heading the
 anchor of another heading.
+
+### Where a document's configuration comes from
+
+An editor integration can ask which configuration a document is linted under,
+for example to lint a project that never set rumdl up less prominently. The
+server advertises this under `experimental.rumdl.configInfo` in its
+capabilities and answers the `rumdl/configInfo` request:
+
+```json
+{"textDocument": {"uri": "file:///project/docs/guide.md"}}
+```
+
+```json
+{"kind": "markdownlint", "path": "/project/.markdownlint.yaml"}
+```
+
+`kind` is one of:
+
+| Kind           | Meaning                                                                     |
+| -------------- | --------------------------------------------------------------------------- |
+| `explicit`     | a config named with `rumdl server --config` or the `configPath` setting     |
+| `project`      | a rumdl config file found for the document                                  |
+| `markdownlint` | a markdownlint config file found for the document                           |
+| `user`         | only a [user-level config](configuration/index.md#user-level-configuration) |
+| `none`         | no config file: the defaults, `--no-config`, or `editorOnly` without a path |
+| `unknown`      | the configuration could not be resolved (a config rumdl cannot read)        |
+
+`path` names the file for the first four kinds. The answer is the one
+discovery gives when the document is linted, so it accounts for configs above
+the workspace folder and for user-level configs.
+
+`editorOnly` keeps a config named with `--config` or `configPath`, so a
+document is `explicit` then.
+
+A client that also sets `experimental.rumdl.configChanged` to `true` in its own
+capabilities receives a `rumdl/configChanged` notification, with empty
+parameters (`{}`), whenever a config file or the settings change, and can ask
+again.
 
 ## Editor configuration
 
@@ -241,6 +283,11 @@ Or use built-in defaults only:
 ```bash
 rumdl server --no-config
 ```
+
+The server then reads no config file at all, as `rumdl check --no-config`
+does: no discovered config, no `configPath` from the editor, and no MkDocs or
+Zensical site config choosing a flavor. Editor rule settings still apply.
+`--isolated` does the same.
 
 ### LSP settings
 

@@ -307,17 +307,17 @@ impl Rule for MD031BlanksAroundFences {
             // Skip if right after frontmatter
             // Skip if right after a Pandoc/Quarto div marker in Pandoc-compatible flavor
             // Use is_effectively_empty_line to handle blockquote blank lines (issue #284)
-            let prev_line_is_pandoc_marker = *opening_line > 0 && is_pandoc_div_marker(lines[*opening_line - 1]);
-            if *opening_line > 0
-                && !Self::is_effectively_empty_line(*opening_line - 1, lines, ctx)
-                && !Self::is_right_after_frontmatter(*opening_line, ctx)
+            let anchor = ctx.myst_block_start(*opening_line);
+            let prev_line_is_pandoc_marker = anchor > 0 && is_pandoc_div_marker(lines[anchor - 1]);
+            if anchor > 0
+                && !Self::is_effectively_empty_line(anchor - 1, lines, ctx)
+                && !Self::is_right_after_frontmatter(anchor, ctx)
                 && !prev_line_is_pandoc_marker
-                && !Self::begins_bare_item(ctx, &bare_items, *opening_line)
+                && !Self::begins_bare_item(ctx, &bare_items, anchor)
             {
-                let (start_line, start_col, end_line, end_col) =
-                    calculate_line_range(*opening_line + 1, lines[*opening_line]);
+                let (start_line, start_col, end_line, end_col) = calculate_line_range(anchor + 1, lines[anchor]);
 
-                let bq_prefix = ctx.blockquote_prefix_for_blank_line(*opening_line);
+                let bq_prefix = ctx.blockquote_prefix_for_blank_line(anchor);
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: start_line,
@@ -327,7 +327,7 @@ impl Rule for MD031BlanksAroundFences {
                     message: "No blank line before fenced code block".to_string(),
                     severity: Severity::Warning,
                     fix: Some(Fix::new(
-                        ctx.line_column_byte_range_with_length(*opening_line + 1, 1, 0),
+                        ctx.line_column_byte_range_with_length(anchor + 1, 1, 0),
                         format!("{bq_prefix}\n"),
                     )),
                 });
@@ -425,15 +425,15 @@ impl Rule for MD031BlanksAroundFences {
             let myst_blocks = Self::myst_directive_line_ranges(ctx);
             for (opening_line, closing_line) in &myst_blocks {
                 // Check for blank line before opener
-                if *opening_line > 0
-                    && !Self::is_effectively_empty_line(*opening_line - 1, lines, ctx)
-                    && !Self::is_right_after_frontmatter(*opening_line, ctx)
+                let anchor = ctx.myst_block_start(*opening_line);
+                if anchor > 0
+                    && !Self::is_effectively_empty_line(anchor - 1, lines, ctx)
+                    && !Self::is_right_after_frontmatter(anchor, ctx)
                     && should_require_blank_line(*opening_line)
-                    && !Self::begins_bare_item(ctx, &bare_items, *opening_line)
+                    && !Self::begins_bare_item(ctx, &bare_items, anchor)
                 {
-                    let (start_line, start_col, end_line, end_col) =
-                        calculate_line_range(*opening_line + 1, lines[*opening_line]);
-                    let bq_prefix = ctx.blockquote_prefix_for_blank_line(*opening_line);
+                    let (start_line, start_col, end_line, end_col) = calculate_line_range(anchor + 1, lines[anchor]);
+                    let bq_prefix = ctx.blockquote_prefix_for_blank_line(anchor);
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         line: start_line,
@@ -443,7 +443,7 @@ impl Rule for MD031BlanksAroundFences {
                         message: "No blank line before MyST directive".to_string(),
                         severity: Severity::Warning,
                         fix: Some(Fix::new(
-                            ctx.line_column_byte_range_with_length(*opening_line + 1, 1, 0),
+                            ctx.line_column_byte_range_with_length(anchor + 1, 1, 0),
                             format!("{bq_prefix}\n"),
                         )),
                     });
@@ -483,8 +483,7 @@ impl Rule for MD031BlanksAroundFences {
             fences.sort_unstable_by_key(|&(start, _, _)| start);
             let mut fences = fences.into_iter().peekable();
             let mut fenced_through = None;
-            let mut in_admonition = false;
-            let mut admonition_indent = 0;
+            let mut admonition_indents = Vec::new();
             let mut i = 0;
 
             while i < lines.len() {
@@ -509,8 +508,18 @@ impl Rule for MD031BlanksAroundFences {
                     continue;
                 }
 
+                let previous_depth = admonition_indents.len();
+                while admonition_indents
+                    .last()
+                    .is_some_and(|&indent| !mkdocs_admonitions::is_admonition_content(line, indent))
+                {
+                    admonition_indents.pop();
+                }
+
                 // Check for MkDocs admonition start
-                if mkdocs_admonitions::is_admonition_start(line) {
+                if let Some(indent) =
+                    mkdocs_admonitions::get_admonition_indent(line).filter(|_| ctx.lines[i].is_container_marker)
+                {
                     // Check for blank line before admonition
                     if i > 0
                         && !Self::is_effectively_empty_line(i - 1, lines, ctx)
@@ -536,19 +545,13 @@ impl Rule for MD031BlanksAroundFences {
                         });
                     }
 
-                    in_admonition = true;
-                    admonition_indent = mkdocs_admonitions::get_admonition_indent(line).unwrap_or(0);
+                    admonition_indents.push(indent);
                     i += 1;
                     continue;
                 }
 
                 // Check if we're exiting an admonition
-                if in_admonition
-                    && !line.trim().is_empty()
-                    && !mkdocs_admonitions::is_admonition_content(line, admonition_indent)
-                {
-                    in_admonition = false;
-
+                if admonition_indents.len() < previous_depth {
                     // Check for blank line after admonition
                     // We need a blank line between the admonition content and the current line
                     // Check if the previous line (i-1) is a blank line separator
@@ -571,8 +574,6 @@ impl Rule for MD031BlanksAroundFences {
                             )),
                         });
                     }
-
-                    admonition_indent = 0;
                 }
 
                 i += 1;
@@ -605,13 +606,19 @@ impl Rule for MD031BlanksAroundFences {
         RuleCategory::CodeBlock
     }
 
+    // Colon directives and admonitions can occur in documents with no code syntax.
+    fn skippable_by_category(&self) -> bool {
+        false
+    }
+
     /// Check if this rule should be skipped
     fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
         if ctx.content.is_empty() {
             return true;
         }
         let has_fences = ctx.likely_has_code() || ctx.has_char('~');
-        let has_mkdocs_admonitions = ctx.flavor == crate::config::MarkdownFlavor::MkDocs && ctx.content.contains("!!!");
+        let has_mkdocs_admonitions = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+            && (ctx.content.contains("!!!") || ctx.content.contains("???"));
         let has_colon_fences = ctx.flavor.supports_colon_code_fences() && ctx.content.contains(":::");
         let has_myst_directives = ctx.flavor.supports_myst_directives() && ctx.content.contains(":::");
         !has_fences && !has_mkdocs_admonitions && !has_colon_fences && !has_myst_directives

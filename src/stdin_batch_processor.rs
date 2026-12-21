@@ -212,7 +212,7 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
     }
 
     let paths: Vec<String> = linted.iter().map(|document| document.path.clone()).collect();
-    let resolved = crate::resolution::resolve_config_groups(
+    let mut resolved = crate::resolution::resolve_config_groups(
         &paths,
         &crate::resolution::RootConfig {
             config: ctx.config,
@@ -228,10 +228,10 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         ctx.explicit_config || ctx.isolated,
     );
 
-    let mut groups_by_path: HashMap<&str, usize> = HashMap::new();
+    let mut groups_by_path: HashMap<String, usize> = HashMap::new();
     for (group_index, group) in resolved.groups.iter().enumerate() {
         for path in &group.files {
-            groups_by_path.insert(path, group_index);
+            groups_by_path.insert(path.clone(), group_index);
         }
     }
     linted.retain(|document| groups_by_path.contains_key(document.path.as_str()));
@@ -256,7 +256,29 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
             false,
         );
     }
-    let mut config_warning = resolved.config_warning;
+    // Per-file settings look each document up by its resolved path. The path
+    // it was supplied as counts too: through a symlink it can lie in an MkDocs
+    // docs directory the resolved path is outside of, which makes it a page.
+    for document in &linted {
+        let path = Path::new(&document.path);
+        resolved.groups[groups_by_path[document.path.as_str()]]
+            .config
+            .name_file(&rumdl_lib::discovery::resolve_for_matching(path), path);
+    }
+    let resolved_paths: Vec<_> = linted
+        .iter()
+        .map(|document| {
+            let path = rumdl_lib::discovery::resolve_for_matching(Path::new(&document.path));
+            (groups_by_path[document.path.as_str()], path)
+        })
+        .collect();
+    let mut config_warning = resolved.config_warning
+        | crate::resolution::report_site_config_problems_for(
+            resolved_paths
+                .iter()
+                .map(|(group, path)| (&resolved.groups[*group].config, path.as_path())),
+            ctx.args,
+        );
 
     let start = Instant::now();
     let mut analyzed = Vec::with_capacity(linted.len());
@@ -453,7 +475,7 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
                 continue;
             }
             match document_links.resolve(&link.target_path, Some(&link_target_policy)) {
-                LinkResolution::Target(target) => {
+                LinkResolution::Target(target, _) => {
                     let key = workspace_key(&target);
                     if supplied_paths.contains(&key) || is_declared_only(&target) || !attempted.insert(target.clone()) {
                         continue;
@@ -584,10 +606,11 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
             .any(|warning| warning.severity == Severity::Error);
 
         let group = &resolved.groups[analyzed_document.group_index];
-        let document_rules = crate::file_processor::rules_reconfigured_by_document(
+        let document_rules = rumdl_lib::rules::rules_reconfigured_by_document_at_path(
             &group.rule_sets.document,
             &group.config,
             rumdl_lib::utils::bom::strip_bom(&document.content),
+            Some(&analyzed_document.config_path),
         );
         // Doc-comment findings carry no fix of their own (the fix pass rewrites
         // the comments), so a Rust file counts what its rules can fix.
@@ -671,6 +694,8 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         had_tool_error: false,
         config_warning,
         reads_editorconfig: resolved.groups.iter().any(|group| group.config.global.editorconfig),
+        // Piped documents are never watched.
+        site_config_sources: std::collections::BTreeSet::new(),
     }
 }
 

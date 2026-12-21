@@ -5,7 +5,8 @@ name: dependencies
 # rolling pull request rather than pushed to main.
 on:
   schedule:
-    - cron: "0 6 * * 1"
+    # Oxc usually publishes on Monday.
+    - cron: "0 6 * * 2"
   workflow_dispatch:
 
 permissions:
@@ -34,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -67,7 +68,7 @@ jobs:
           sudo install -m 0755 /tmp/upd /usr/local/bin/upd
           upd --version
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -75,7 +76,7 @@ jobs:
 
       # Prebuilt cargo-binstall so mise does not compile it from source
       # before it can binstall nextest; see the Test job in ci.yml.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-binstall
 
@@ -86,7 +87,7 @@ jobs:
       - name: Install Rust components
         run: rustup component add clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
 
@@ -100,8 +101,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          upd --apply --max-bump minor --min-age 7d --lock --no-color \
-            --format text Cargo.toml fuzz/Cargo.toml 2>&1 | tee /tmp/upd.txt
+          make update-deps 2>&1 | tee /tmp/upd.txt
           {
             echo "### Dependency updates"
             echo '```'
@@ -119,10 +119,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if ! upd --dry-run --only-bump major --min-age 7d --no-color \
-            --format text Cargo.toml fuzz/Cargo.toml > /tmp/upd-major.txt 2>&1; then
-            echo "::warning::The incompatible-upgrade report failed; see the step summary for details."
-            echo "Report incomplete: upd returned an error." >> /tmp/upd-major.txt
+          if ! make report-deps-major > /tmp/upd-major.txt 2>&1; then
+            echo "::warning::The incompatible-upgrade report is incomplete; see the step summary for details."
           fi
           {
             echo "### Incompatible dependency upgrades (not applied)"
@@ -140,7 +138,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           # `annotated` covers the mise version each workflow passes to
           # jdx/mise-action, carrying an annotation that names
           # `github-releases jdx/mise`. It is needed alongside `actions`, not
@@ -148,8 +146,9 @@ jobs:
           # nothing else, so each half reports lines the other leaves alone.
           # Spelling the marker itself here would make this comment an
           # annotation and put upd to work on the documentation.
-          upd --dry-run --max-bump minor --min-age 7d --no-color \
-            --format text -l actions,pre-commit,mise,annotated > /tmp/upd-actions.txt 2>&1 || true
+          if ! make report-deps-tooling > /tmp/upd-actions.txt 2>&1; then
+            echo "::warning::The action, hook and toolchain report is incomplete; see the step summary for details."
+          fi
           {
             echo "### Action, hook and toolchain updates (not applied)"
             echo '```'
@@ -208,7 +207,9 @@ jobs:
 
           {
             echo "Weekly dependency refresh by [upd](https://github.com/rvben/upd) \`${UPD_VERSION}\`,"
-            echo "capped at minor and skipping releases younger than 7 days."
+            echo "with breaking updates and no age filter for the Oxc parser family."
+            echo "This can also update dependencies required by the new Oxc release."
+            echo "Other direct dependencies are capped at minor with a 7-day cooldown."
             echo
             echo '```'
             cat /tmp/upd.txt

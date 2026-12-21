@@ -507,8 +507,29 @@
     "MD096": {
       "$ref": "#/$defs/MD096"
     },
+    "MD097": {
+      "$ref": "#/$defs/MD097"
+    },
+    "MD098": {
+      "$ref": "#/$defs/MD098"
+    },
+    "MD099": {
+      "$ref": "#/$defs/MD099"
+    },
+    "MD100": {
+      "$ref": "#/$defs/MD100"
+    },
+    "MD101": {
+      "$ref": "#/$defs/MD101"
+    },
+    "MD102": {
+      "$ref": "#/$defs/MD102"
+    },
     "blank-line-after-frontmatter": {
       "$ref": "#/$defs/MD071"
+    },
+    "blanket-disable": {
+      "$ref": "#/$defs/MD098"
     },
     "blanks-around-fences": {
       "$ref": "#/$defs/MD031"
@@ -530,6 +551,9 @@
     },
     "cjk-spacing": {
       "$ref": "#/$defs/MD089"
+    },
+    "closing-fence-indent": {
+      "$ref": "#/$defs/MD101"
     },
     "code-block-style": {
       "$ref": "#/$defs/MD046"
@@ -597,6 +621,9 @@
     "invisible-characters": {
       "$ref": "#/$defs/MD084"
     },
+    "link-boundaries": {
+      "$ref": "#/$defs/MD102"
+    },
     "link-confusables": {
       "$ref": "#/$defs/MD095"
     },
@@ -623,6 +650,9 @@
     },
     "list-marker-space": {
       "$ref": "#/$defs/MD030"
+    },
+    "literal-unicode": {
+      "$ref": "#/$defs/MD099"
     },
     "merge-conflict": {
       "$ref": "#/$defs/MD092"
@@ -668,6 +698,9 @@
     },
     "no-formatting-in-headings": {
       "$ref": "#/$defs/MD093"
+    },
+    "no-formatting-in-table-headers": {
+      "$ref": "#/$defs/MD097"
     },
     "no-hard-tabs": {
       "$ref": "#/$defs/MD010"
@@ -785,6 +818,9 @@
     },
     "ul-style": {
       "$ref": "#/$defs/MD004"
+    },
+    "unnecessary-escape": {
+      "$ref": "#/$defs/MD100"
     },
     "unused-disable-comment": {
       "$ref": "#/$defs/MD087"
@@ -1063,8 +1099,29 @@
         "MD096": {
           "$ref": "#/$defs/MD096"
         },
+        "MD097": {
+          "$ref": "#/$defs/MD097"
+        },
+        "MD098": {
+          "$ref": "#/$defs/MD098"
+        },
+        "MD099": {
+          "$ref": "#/$defs/MD099"
+        },
+        "MD100": {
+          "$ref": "#/$defs/MD100"
+        },
+        "MD101": {
+          "$ref": "#/$defs/MD101"
+        },
+        "MD102": {
+          "$ref": "#/$defs/MD102"
+        },
         "blank-line-after-frontmatter": {
           "$ref": "#/$defs/MD071"
+        },
+        "blanket-disable": {
+          "$ref": "#/$defs/MD098"
         },
         "blanks-around-fences": {
           "$ref": "#/$defs/MD031"
@@ -1086,6 +1143,9 @@
         },
         "cjk-spacing": {
           "$ref": "#/$defs/MD089"
+        },
+        "closing-fence-indent": {
+          "$ref": "#/$defs/MD101"
         },
         "code-block-style": {
           "$ref": "#/$defs/MD046"
@@ -1156,6 +1216,9 @@
         "line-length": {
           "$ref": "#/$defs/MD013"
         },
+        "link-boundaries": {
+          "$ref": "#/$defs/MD102"
+        },
         "link-confusables": {
           "$ref": "#/$defs/MD095"
         },
@@ -1182,6 +1245,9 @@
         },
         "list-marker-space": {
           "$ref": "#/$defs/MD030"
+        },
+        "literal-unicode": {
+          "$ref": "#/$defs/MD099"
         },
         "merge-conflict": {
           "$ref": "#/$defs/MD092"
@@ -1227,6 +1293,9 @@
         },
         "no-formatting-in-headings": {
           "$ref": "#/$defs/MD093"
+        },
+        "no-formatting-in-table-headers": {
+          "$ref": "#/$defs/MD097"
         },
         "no-hard-tabs": {
           "$ref": "#/$defs/MD010"
@@ -1344,6 +1413,9 @@
         },
         "ul-style": {
           "$ref": "#/$defs/MD004"
+        },
+        "unnecessary-escape": {
+          "$ref": "#/$defs/MD100"
         },
         "unused-disable-comment": {
           "$ref": "#/$defs/MD087"
@@ -3391,10 +3463,20 @@
           "default": true
         },
         "ignore-frontmatter-fields": {
-          "description": "Top-level frontmatter keys whose values are not checked. Matched\ncase-insensitively. `None` checks every field. A parent key excludes\nits whole subtree."
+          "description": "Top-level frontmatter keys whose values are not checked. Matched\ncase-insensitively. A parent key excludes its whole subtree.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         },
         "ignore_frontmatter_fields": {
-          "description": "Top-level frontmatter keys whose values are not checked. Matched\ncase-insensitively. `None` checks every field. A parent key excludes\nits whole subtree."
+          "description": "Top-level frontmatter keys whose values are not checked. Matched\ncase-insensitively. A parent key excludes its whole subtree.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         },
         "names": {
           "description": "Names with the capitalization they should always have, e.g.\n`[\"JavaScript\", \"GitHub\", \"Node.js\"]`. Every other spelling of the same name\nin the document is reported.",
@@ -3526,12 +3608,12 @@
       "type": "object",
       "properties": {
         "anchor-style": {
-          "description": "Anchor generation style to match the target platform One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
         "anchor_style": {
-          "description": "Anchor generation style to match the target platform One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
@@ -3801,6 +3883,22 @@
           },
           "default": []
         },
+        "ignore-patterns": {
+          "description": "Regular expressions for link destinations that are not validated.\n\nA destination matching any pattern is skipped: it is never reported as\nmissing, and `compact-paths` and `self-referential-links` do not read\nit. Use it for destinations a site generator or extension resolves\nitself, such as `$site:posts/index.html` or `$ref:second-post.md`.\n\nA pattern is matched anywhere in the destination (anchor it with `^`\nand `$`), against the destination as written: after Markdown escapes\nare resolved, but before percent-decoding, and with any `?query` and\n`#fragment` still attached. It applies to inline links, images,\nreference definitions, and to HTML-comment links and frontmatter\nvalues when those are checked. A pattern that is not a valid regular\nexpression is reported and ignored, so it never hides a link.\n\nExample:\n```toml\n[MD057]\nignore-patterns = ['^\\$(site|ref):']\n```",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "ignore_patterns": {
+          "description": "Regular expressions for link destinations that are not validated.\n\nA destination matching any pattern is skipped: it is never reported as\nmissing, and `compact-paths` and `self-referential-links` do not read\nit. Use it for destinations a site generator or extension resolves\nitself, such as `$site:posts/index.html` or `$ref:second-post.md`.\n\nA pattern is matched anywhere in the destination (anchor it with `^`\nand `$`), against the destination as written: after Markdown escapes\nare resolved, but before percent-decoding, and with any `?query` and\n`#fragment` still attached. It applies to inline links, images,\nreference definitions, and to HTML-comment links and frontmatter\nvalues when those are checked. A pattern that is not a valid regular\nexpression is reported and ignored, so it never hides a link.\n\nExample:\n```toml\n[MD057]\nignore-patterns = ['^\\$(site|ref):']\n```",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
         "roots": {
           "description": "Root directories used when `absolute-links = \"relative_to_roots\"`.\n\nAbsolute links are resolved against each configured root in order, then\nagainst the project root as an implicit fallback. The first root under\nwhich the target file exists passes the check. A warning is emitted only\nwhen no resolution finds the file.\n\nThe implicit project-root fallback supports both link styles in the same\nproject without extra configuration: `/foo.md` (relative to a configured\nroot) and `/content/en/foo.md` (literal path from the project root).\n\nPaths are resolved relative to the project root when not absolute.\nTrailing slashes are normalized automatically.\n\nWhen `roots` is empty, absolute links are validated against the project\nroot only — useful for single-root projects where every absolute link\nresolves directly from the project root.\n\nExample:\n```toml\n[MD057]\nabsolute-links = \"relative_to_roots\"\nroots = [\"content/en\", \"content/zh-cn\"]\n```",
           "type": "array",
@@ -3965,6 +4063,16 @@
         },
         "column_align_header": {
           "description": "Controls alignment specifically for the header row.\n\nWhen set, overrides `column-align` for the header row only.\nIf not set, falls back to `column-align`.\n\n# Examples\n\n```toml\n[MD060]\nstyle = \"aligned\"\ncolumn-align-header = \"center\"  # Center header text\ncolumn-align-body = \"left\"      # Left-align body text\n```"
+        },
+        "empty-cell": {
+          "description": "Empty cells in unaligned rows with one space of cell padding.\nUse `single` for one space between pipes (mdformat), or `padded`\nfor two (Mintlify). Other padding widths use the full padding on both sides. One of `single`, `padded`.",
+          "default": "single",
+          "type": "string"
+        },
+        "empty_cell": {
+          "description": "Empty cells in unaligned rows with one space of cell padding.\nUse `single` for one space between pipes (mdformat), or `padded`\nfor two (Mintlify). Other padding widths use the full padding on both sides. One of `single`, `padded`.",
+          "default": "single",
+          "type": "string"
         },
         "enabled": {
           "type": "boolean",
@@ -4536,12 +4644,12 @@
       "type": "object",
       "properties": {
         "anchor-style": {
-          "description": "Anchor generation style to match the target platform. One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform. One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
         "anchor_style": {
-          "description": "Anchor generation style to match the target platform. One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform. One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
@@ -4576,16 +4684,16 @@
       "type": "object",
       "properties": {
         "max-consecutive": {
-          "description": "Maximum length of a run of adjacent emphasis spans separated only by\nwhitespace and punctuation. A longer run is flagged. Unset disables the\ncheck; `Some(0)` forbids any emphasis (every span is at least a run of one)."
+          "description": "Maximum spans selected by `targets` in a run separated only by whitespace\nand punctuation. Omit to disable this check. Zero flags even a single span."
         },
         "max_consecutive": {
-          "description": "Maximum length of a run of adjacent emphasis spans separated only by\nwhitespace and punctuation. A longer run is flagged. Unset disables the\ncheck; `Some(0)` forbids any emphasis (every span is at least a run of one)."
+          "description": "Maximum spans selected by `targets` in a run separated only by whitespace\nand punctuation. Omit to disable this check. Zero flags even a single span."
         },
         "max-per-paragraph": {
-          "description": "Maximum emphasis spans allowed in a single paragraph. A paragraph with\nmore than this many spans is flagged. Unset disables the check; `Some(0)`\nforbids all emphasis in a paragraph."
+          "description": "Maximum spans selected by `targets` per paragraph. Omit to disable this\ncheck. Zero flags every paragraph containing a selected span."
         },
         "max_per_paragraph": {
-          "description": "Maximum emphasis spans allowed in a single paragraph. A paragraph with\nmore than this many spans is flagged. Unset disables the check; `Some(0)`\nforbids all emphasis in a paragraph."
+          "description": "Maximum spans selected by `targets` per paragraph. Omit to disable this\ncheck. Zero flags every paragraph containing a selected span."
         },
         "targets": {
           "description": "Which emphasis spans to count. Defaults to `strong` (bold only), the\npattern reported as the primary readability problem. One of `strong`, `emphasis`, `all`.",
@@ -4942,6 +5050,146 @@
         },
         "severity": {
           "$ref": "#/$defs/Severity"
+        }
+      }
+    },
+    "MD097": {
+      "description": "Table headers should not contain inline formatting",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Report inline code spans in table headers.",
+          "type": "boolean",
+          "default": true
+        },
+        "emphasis": {
+          "description": "Report ordinary emphasis (`*`/`_`) in table headers.",
+          "type": "boolean",
+          "default": true
+        },
+        "strong": {
+          "description": "Report strong emphasis (`**`/`__`) in table headers.",
+          "type": "boolean",
+          "default": true
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD098": {
+      "description": "Disable comments should name explicit rules",
+      "type": "object",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD099": {
+      "description": "Prefer literal Unicode characters to character references",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Character references allowed as written, including the ampersand and semicolon.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "numeric": {
+          "description": "Also report numeric character references.",
+          "type": "boolean",
+          "default": true
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD100": {
+      "description": "Avoid likely unnecessary punctuation escapes in prose",
+      "type": "object",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD101": {
+      "description": "Closing code fence should be indented like its opening fence",
+      "type": "object",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD102": {
+      "description": "Links should not cross a configured boundary",
+      "type": "object",
+      "properties": {
+        "boundaries": {
+          "description": "The boundaries. A link gets one warning, from the first boundary in\nthis order that it crosses.",
+          "type": "array",
+          "items": {
+            "description": "One boundary: the files in `source` must not link to the targets in `deny`.",
+            "type": "object",
+            "properties": {
+              "source": {
+                "description": "Globs for the files whose links the boundary checks, relative to the\nproject root. The same dialect as `per-file-flavor`.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "deny": {
+                "description": "Globs for the link targets that the source files must not link to,\nrelative to the project root. A link to a directory matches the\ndirectory and the files below it.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "reason": {
+                "description": "Why the boundary exists. The warning shows it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "default": []
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
         }
       }
     }

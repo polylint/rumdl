@@ -6,8 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 mod md060_config;
 use crate::md013_line_length::MD013Config;
-pub use md060_config::ColumnAlign;
-pub use md060_config::MD060Config;
+pub use md060_config::{ColumnAlign, EmptyCell, MD060Config};
 
 /// Identifies the type of row in a table for formatting purposes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +78,7 @@ struct RowFormatOptions {
 /// style = "aligned"    # Can be "aligned", "compact", "tight", or "any"
 /// max-width = 0        # Default: inherit from MD013's line-length
 /// pad-width = 1        # Spaces per side of a cell; unset keeps each style's own
+/// empty-cell = "single"  # Use "padded" for Mintlify-compatible compact empty cells
 /// ```
 ///
 /// ### Style Options
@@ -204,7 +204,7 @@ impl MD060TableFormat {
                 column_align_body: None,
                 loose_last_column: false,
                 aligned_delimiter: false,
-                pad_width: None,
+                ..MD060Config::default()
             },
             md013_config: MD013Config::default(),
             md013_disabled: false,
@@ -411,8 +411,8 @@ impl MD060TableFormat {
             *last = header_width;
         }
 
-        // GFM requires delimiter rows to have at least 3 dashes per column.
-        // To ensure visual alignment, all columns must be at least width 3.
+        // Aligned output uses at least three dashes per delimiter cell.
+        // Pad the corresponding content columns to match.
         let mut final_widths: Vec<usize> = column_widths.iter().map(|&w| w.max(3)).collect();
 
         // Adjust column widths to accommodate alignment indicators (colons) in delimiter row
@@ -541,7 +541,7 @@ impl MD060TableFormat {
     /// cell only gets `pad_width` spaces on each side of its trimmed content.
     ///
     /// `pad_width = 0` is the `tight` style, `pad_width = 1` the `compact` one.
-    fn format_table_unaligned(cells: &[String], pad_width: usize) -> String {
+    fn format_table_unaligned(&self, cells: &[String], pad_width: usize) -> String {
         if pad_width == 0 {
             return Self::format_table_tight(cells);
         }
@@ -550,11 +550,7 @@ impl MD060TableFormat {
         let formatted_cells: Vec<String> = cells
             .iter()
             .map(|cell| match cell.trim() {
-                // An empty compact cell is a single space between pipes (`| |`),
-                // matching mdformat's canonical form. This keeps rumdl's output stable
-                // when both tools format the same file. A wider pad has no content to
-                // sit between the pipes, so it is doubled rather than halved.
-                "" if pad_width == 1 => " ".to_string(),
+                "" if pad_width == 1 && self.config.empty_cell == EmptyCell::Single => pad.clone(),
                 trimmed => format!("{pad}{trimmed}{pad}"),
             })
             .collect();
@@ -658,13 +654,11 @@ impl MD060TableFormat {
             return false;
         }
 
-        // Check delimiter row has valid minimum widths (3 chars: at least one dash + optional colons)
-        // Delimiter row is always at index 1
+        // The delimiter row is at index 1. Each cell needs at least one dash.
         if let Some(delimiter_row) = parsed.get(1) {
             if !Self::is_delimiter_row(delimiter_row) {
                 return false;
             }
-            // Check each delimiter cell has at least one dash (minimum valid is "---" or ":--" etc)
             for cell in delimiter_row {
                 let trimmed = cell.trim();
                 let dash_count = trimmed.chars().filter(|&c| c == '-').count();
@@ -780,11 +774,7 @@ impl MD060TableFormat {
         true
     }
 
-    fn detect_table_style(
-        table_lines: &[&str],
-        flavor: crate::config::MarkdownFlavor,
-        pad_width: Option<usize>,
-    ) -> Option<String> {
+    fn detect_table_style(&self, table_lines: &[&str], flavor: crate::config::MarkdownFlavor) -> Option<String> {
         if table_lines.is_empty() {
             return None;
         }
@@ -793,7 +783,7 @@ impl MD060TableFormat {
         // A table is only "tight" or "compact" if ALL rows follow that pattern
         let mut is_tight = true;
         let mut is_compact = true;
-        let configured_pad = pad_width.map(|width| " ".repeat(width));
+        let configured_pad = self.config.pad_width.map(|width| " ".repeat(width));
 
         for line in table_lines {
             let cells = Self::parse_table_row_with_flavor(line, flavor);
@@ -810,23 +800,16 @@ impl MD060TableFormat {
             // Check if this row has no padding
             let row_has_no_padding = cells.iter().all(|cell| !cell.starts_with(' ') && !cell.ends_with(' '));
 
-            // Compact rows pad every cell with one space on each side. An
-            // empty compact cell is the special case `" "` (single space
-            // between pipes), matching mdformat's canonical empty cell.
-            let row_has_single_space = cells.iter().all(|cell| match cell.trim() {
-                "" => cell == " ",
-                trimmed => cell == &format!(" {trimmed} "),
-            });
-
-            // Also recognize the unaligned form produced by configured padding.
-            // Otherwise `any` would reinterpret its own wider compact output as
-            // aligned on the next pass and expand the column widths.
-            let row_has_configured_padding = configured_pad.as_ref().is_some_and(|pad| {
+            // Recognize the single-space form when migrating a compact table
+            // to padded empty cells, and recognize the configured output on later passes.
+            let has_padding = |pad: &str| {
                 cells.iter().all(|cell| match cell.trim() {
-                    "" if pad.len() == 1 => cell == " ",
+                    "" if pad == " " => cell == " " || (self.config.empty_cell == EmptyCell::Padded && cell == "  "),
                     trimmed => cell == &format!("{pad}{trimmed}{pad}"),
                 })
-            });
+            };
+            let row_has_single_space = has_padding(" ");
+            let row_has_configured_padding = configured_pad.as_deref().is_some_and(has_padding);
 
             // If any row doesn't match tight, the table isn't tight
             if !row_has_no_padding {
@@ -858,8 +841,9 @@ impl MD060TableFormat {
         &self,
         lines: &[&str],
         table_block: &crate::utils::table_utils::TableBlock,
-        flavor: crate::config::MarkdownFlavor,
+        ctx: &crate::lint_context::LintContext,
     ) -> TableFormatResult {
+        let flavor = ctx.flavor;
         let mut result = Vec::new();
         let mut auto_compacted = false;
         let mut aligned_width = None;
@@ -869,9 +853,12 @@ impl MD060TableFormat {
             .chain(table_block.content_lines.iter().map(|&idx| lines[idx]))
             .collect();
 
+        let in_jsx = table_block.inside_jsx(ctx);
+
         // The other rows are not at the header's indentation, and moving them there
         // would leave indented code. Gherkin tables are not subject to that rule.
-        if flavor != crate::config::MarkdownFlavor::MDG
+        if !in_jsx
+            && flavor != crate::config::MarkdownFlavor::MDG
             && TableUtils::header_is_indented_as_code(table_lines[0], table_lines[1], table_block)
         {
             return TableFormatResult {
@@ -973,7 +960,7 @@ impl MD060TableFormat {
 
         match style {
             "any" => {
-                let detected_style = Self::detect_table_style(&stripped_lines, flavor, self.config.pad_width);
+                let detected_style = self.detect_table_style(&stripped_lines, flavor);
                 if detected_style.is_none() {
                     return TableFormatResult {
                         lines: table_lines.iter().map(std::string::ToString::to_string).collect(),
@@ -992,7 +979,7 @@ impl MD060TableFormat {
                 for (row_idx, line) in stripped_lines.iter().enumerate() {
                     let cells = Self::parse_table_row_with_flavor(line, flavor);
                     match target_style.as_str() {
-                        "tight" | "compact" => result.push(Self::format_table_unaligned(&cells, pad_width)),
+                        "tight" | "compact" => result.push(self.format_table_unaligned(&cells, pad_width)),
                         _ => {
                             let column_widths =
                                 Self::calculate_column_widths(&stripped_lines, flavor, self.config.loose_last_column);
@@ -1036,7 +1023,7 @@ impl MD060TableFormat {
                         result.push(Self::format_delimiter_aligned_to_header(&cells, widths, pad_width));
                         continue;
                     }
-                    result.push(Self::format_table_unaligned(&cells, pad_width));
+                    result.push(self.format_table_unaligned(&cells, pad_width));
                 }
             }
             "aligned" | "aligned-no-space" => {
@@ -1096,7 +1083,7 @@ impl MD060TableFormat {
                             ));
                             continue;
                         }
-                        result.push(Self::format_table_unaligned(&cells, compact_pad_width));
+                        result.push(self.format_table_unaligned(&cells, compact_pad_width));
                     }
                 } else {
                     // Parse column alignments from delimiter row (always at index 1)
@@ -1164,7 +1151,11 @@ impl MD060TableFormat {
             .into_iter()
             .enumerate()
             .map(|(i, line)| {
-                if let Some(mdg_indent) = &mdg_indent {
+                if in_jsx {
+                    let row = formatted_indices[i];
+                    let prefix = TableUtils::jsx_row_prefix(table_lines[row], stripped_lines[i]);
+                    format!("{prefix}{line}")
+                } else if let Some(mdg_indent) = &mdg_indent {
                     format!("{blockquote_prefix}{mdg_indent}{line}")
                 } else if list_context.is_some() {
                     if i == 0 {
@@ -1177,7 +1168,7 @@ impl MD060TableFormat {
                 } else if let Some(header_prefix) = header_prefix.filter(|_| i == 0) {
                     format!("{header_prefix}{line}")
                 } else if header_prefix.is_some() {
-                    let own = Self::extract_blockquote_prefix(table_lines[i]).0;
+                    let own = Self::extract_blockquote_prefix(table_lines[formatted_indices[i]]).0;
                     format!("{own}{line}")
                 } else if container_indented && blockquote_prefix.is_empty() {
                     // The row's own indentation keeps it inside its admonition or tab
@@ -1227,7 +1218,7 @@ impl Rule for MD060TableFormat {
         let table_blocks = &ctx.table_blocks;
 
         for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
-            let format_result = self.fix_table_block(lines, table_block, ctx.flavor);
+            let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
                 .chain(std::iter::once(table_block.delimiter_line))
@@ -1307,7 +1298,7 @@ impl Rule for MD060TableFormat {
         let mut result_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
 
         for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
-            let format_result = self.fix_table_block(lines, table_block, ctx.flavor);
+            let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
                 .chain(std::iter::once(table_block.delimiter_line))
@@ -1353,8 +1344,22 @@ impl Rule for MD060TableFormat {
         let rule_config = crate::rule_config_serde::load_rule_config::<MD060Config>(config);
         let md013_config = MD013Config::from_document_config(config);
 
-        // Check if MD013 is globally disabled
-        let md013_disabled = config.global.disable.iter().any(|r| r == "MD013");
+        // Under disable=all, explicitly enabled rules survive unless removed
+        // by extend-disable. Use the same filtering path for that case.
+        let md013_disabled = if super::contains_all_keyword(&config.global.disable) {
+            let md013 = <super::MD013LineLength as Rule>::from_config(config);
+            super::filter_rules(&[md013], &config.global).is_empty()
+        } else {
+            config
+                .global
+                .disable
+                .iter()
+                .chain(config.global.extend_disable.iter())
+                .any(|rule| {
+                    let name = crate::config::resolve_rule_name(rule.trim());
+                    name == "MD013" || name.eq_ignore_ascii_case("all")
+                })
+        };
 
         Box::new(Self::from_config_struct(rule_config, md013_config, md013_disabled))
     }
@@ -1390,6 +1395,21 @@ mod tests {
         let lines: Vec<&str> = fixed.lines().collect();
         assert_eq!(lines[0].len(), lines[1].len());
         assert_eq!(lines[1].len(), lines[2].len());
+    }
+
+    #[test]
+    fn jsx_table_padding_is_checked_independently_of_indentation() {
+        let compact = "<Note>\n  | A | B |\n  | --- | --- |\n  | a | b |\n</Note>\n";
+        let ctx = LintContext::new(compact, crate::config::MarkdownFlavor::MDX, None);
+        for style in ["any", "compact"] {
+            let rule = MD060TableFormat::new(true, style.to_string());
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{style}");
+        }
+        let aligned = MD060TableFormat::new(true, "aligned".to_string());
+        assert!(!aligned.check(&ctx).unwrap().is_empty());
+        let fixed = aligned.fix(&ctx).unwrap();
+        let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::MDX, None);
+        assert!(aligned.check(&ctx).unwrap().is_empty());
     }
 
     #[test]
@@ -1569,7 +1589,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -1626,7 +1646,7 @@ mod tests {
         let fixed = rule.fix(&ctx).unwrap();
         let lines: Vec<&str> = fixed.lines().collect();
 
-        // Should have at least 3 dashes per column (GFM requirement)
+        // Aligned output uses at least three dashes per delimiter cell.
         assert!(lines[1].contains("---"), "Should have minimum 3 dashes");
         // All rows should have equal length
         assert_eq!(lines[0].len(), lines[1].len());
@@ -1693,8 +1713,7 @@ mod tests {
     fn test_md060_minimum_column_width() {
         let rule = MD060TableFormat::new(true, "aligned".to_string());
 
-        // Test with very short column content to ensure minimum width of 3
-        // GFM requires at least 3 dashes in delimiter rows
+        // A single dash is valid input. Aligned formatting uses at least three.
         let content = "| ID | Name |\n|-|-|\n| 1 | A |";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
 
@@ -1721,7 +1740,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -1756,7 +1775,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false); // MD013 setting doesn't matter
 
@@ -1792,7 +1811,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -1823,7 +1842,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(30), false);
 
@@ -1851,7 +1870,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule_tight = MD060TableFormat::from_config_struct(config_tight, md013_with_line_length(80), false);
 
@@ -1873,7 +1892,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -1902,7 +1921,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
 
         // Test with different MD013 line_length values
@@ -1939,7 +1958,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -1964,7 +1983,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule_under = MD060TableFormat::from_config_struct(config_under, md013_with_line_length(80), false);
 
@@ -1987,7 +2006,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -2060,7 +2079,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, md013_with_line_length(80), false);
 
@@ -2082,6 +2101,81 @@ mod tests {
     // === Issue #219: Unlimited table width tests ===
 
     #[test]
+    fn test_md060_from_config_honors_all_disable_sources_for_md013() {
+        let content = "| Very Long Column Header A | Very Long Column Header B | Very Long Column Header C |\n|---|---|---|\n| data | data | data |";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+
+        for (list, name) in [
+            (&["md013"], "disable"),
+            (&["line-length"], "extend_disable"),
+            (&["all"], "extend_disable"),
+        ] {
+            let mut config = crate::config::Config::default();
+            let mut rule_config = crate::config::RuleConfig::default();
+            rule_config
+                .values
+                .insert("style".to_string(), toml::Value::String("aligned".to_string()));
+            config.rules.insert("MD060".to_string(), rule_config);
+            let mut md013_rule_config = crate::config::RuleConfig::default();
+            md013_rule_config
+                .values
+                .insert("line-length".to_string(), toml::Value::Integer(40));
+            md013_rule_config
+                .values
+                .insert("tables".to_string(), toml::Value::Boolean(true));
+            config.rules.insert("MD013".to_string(), md013_rule_config);
+            for entry in list {
+                if name == "disable" {
+                    config.global.disable.push(entry.to_string());
+                } else {
+                    config.global.extend_disable.push(entry.to_string());
+                }
+            }
+
+            let rule = <MD060TableFormat as crate::rule::Rule>::from_config(&config);
+            let warnings = rule.check(&ctx).unwrap();
+            assert!(
+                warnings.iter().all(|w| !w.message.contains("too wide")),
+                "{name}={list:?}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_md060_inherits_md013_when_enabled_after_disable_all() {
+        let content = "| Very Long Column Header A | Very Long Column Header B | Very Long Column Header C |\n|---|---|---|\n| data | data | data |";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let mut config = crate::config::Config::default();
+        config.global.disable = vec!["all".into()];
+        config.global.enable = vec!["MD013".into(), "MD060".into()];
+        let mut table = crate::config::RuleConfig::default();
+        table
+            .values
+            .insert("style".into(), toml::Value::String("aligned".into()));
+        config.rules.insert("MD060".into(), table);
+        let mut width = crate::config::RuleConfig::default();
+        width.values.insert("line-length".into(), toml::Value::Integer(40));
+        width.values.insert("tables".into(), toml::Value::Boolean(true));
+        config.rules.insert("MD013".into(), width);
+        for (enabled, extended_disabled, limited) in [
+            (vec!["MD013", "MD060"], vec![], true),
+            (vec!["all"], vec![], true),
+            (vec!["MD060"], vec![], false),
+            (vec!["MD013", "MD060"], vec!["line-length"], false),
+        ] {
+            config.global.enable = enabled.into_iter().map(str::to_owned).collect();
+            config.global.extend_disable = extended_disabled.into_iter().map(str::to_owned).collect();
+            let rule = <MD060TableFormat as crate::rule::Rule>::from_config(&config);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(
+                warnings.iter().any(|w| w.message.contains("too wide")),
+                limited,
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_md060_unlimited_when_md013_disabled() {
         // When MD013 is globally disabled, max_width should be unlimited
         let config = MD060Config {
@@ -2093,7 +2187,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let md013_config = MD013Config::default();
         let rule = MD060TableFormat::from_config_struct(config, md013_config, true /* disabled */);
@@ -2125,7 +2219,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let md013_config = MD013Config {
             tables: false, // User doesn't care about table line length
@@ -2160,7 +2254,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let md013_config = MD013Config {
             tables: true,
@@ -2195,7 +2289,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let md013_config = MD013Config {
             tables: false,                          // This would make it unlimited...
@@ -2228,7 +2322,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let md013_config = MD013Config {
             tables: true,
@@ -2264,7 +2358,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2303,7 +2397,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2331,7 +2425,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2359,7 +2453,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2428,7 +2522,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2461,7 +2555,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2492,7 +2586,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2522,7 +2616,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2558,7 +2652,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2590,7 +2684,7 @@ mod tests {
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2673,7 +2767,7 @@ style = "aligned"
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2709,7 +2803,7 @@ style = "aligned"
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2736,7 +2830,7 @@ style = "aligned"
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2764,7 +2858,7 @@ style = "aligned"
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2792,7 +2886,7 @@ style = "aligned"
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 
@@ -2822,7 +2916,7 @@ style = "aligned"
             column_align_body: None,
             loose_last_column: false,
             aligned_delimiter: false,
-            pad_width: None,
+            ..MD060Config::default()
         };
         let rule = MD060TableFormat::from_config_struct(config, MD013Config::default(), false);
 

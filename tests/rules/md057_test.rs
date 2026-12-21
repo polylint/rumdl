@@ -3024,13 +3024,143 @@ fn test_compact_paths_image_fix_unicode_before() {
 }
 
 #[test]
+fn test_compact_paths_preserves_url_spelling_and_suffixes() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    for path in [
+        "a%20b.png",
+        "a%23b.png?raw=1#preview",
+        "a%3Fb.png",
+        "%252F.png",
+        "a%2fb.png",
+        "folder/",
+        "a(b).png",
+    ] {
+        let content = format!("![x](./{path}) [y](./{path})\n\n[pic]: ./{path}\n");
+        let expected = format!("![x]({path}) [y]({path})\n\n[pic]: {path}\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), expected, "{path}");
+    }
+}
+
+#[test]
+fn test_compact_paths_matches_encoded_directories_without_decoding_the_filename() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("my dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a b.png"), "PNG").unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(&dir);
+    let content = "![x](../my%20dir/a%20b.png)";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(rule.fix(&ctx).unwrap(), "![x](a%20b.png)");
+}
+
+#[test]
+fn test_compact_paths_preserves_angle_delimiters_around_unmatched_parentheses() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    let input = "![x](<./a(b.png>) [y](<./a(b.png>)\n\n[pic]: <./a(b.png>\n";
+    let ctx = LintContext::new(input, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(rule.fix(&ctx).unwrap(), input.replace("./a(b.png", "a(b.png"));
+}
+
+#[test]
+fn test_compact_paths_rejects_changes_to_destination_syntax_or_target() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    for path in [
+        "./a%2fb/../z.png",
+        "./a(/../b).png",
+        "./<name>",
+        "./https:img.png",
+        r"./\photo.png",
+        "./>img.png",
+        "./~~~a",
+    ] {
+        let content = format!("![x](\n{path}) ![ok](./ok.png)\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(ctx.images().len(), 2, "{path}");
+        assert_eq!(ctx.images()[0].url, path);
+        assert_eq!(rule.fix(&ctx).unwrap(), format!("![x](\n{path}) ![ok](ok.png)\n"));
+    }
+}
+
+#[test]
+fn test_compact_paths_keeps_titles_from_starting_list_items() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    for path in ["+", "*", "1."] {
+        let content = format!("![x](\n./{path} \"title\")\n\n[pic]:\n./{path} \"title\"\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(ctx.images().len(), 1);
+        assert!(
+            pulldown_cmark::Parser::new(&content)
+                .reference_definitions()
+                .get("pic")
+                .is_some()
+        );
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+}
+
+#[test]
+fn test_compact_paths_does_not_recommend_breaking_a_paragraph() {
+    let dir = tempdir().unwrap();
+    for name in ["1", "+", "ok.png"] {
+        fs::write(dir.path().join(name), "PNG").unwrap();
+    }
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    let input = "![x](\n./1) caption\n\n[y](\n./+ \"title\")\n\n[pic]:\n./+ \"title\"\n\n![z](./ok.png)\n";
+    let ctx = LintContext::new(input, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let warnings = rule.check(&ctx).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].line, 10);
+    assert_eq!(rule.fix(&ctx).unwrap(), input.replace("./ok.png", "ok.png"));
+}
+
+#[test]
+fn test_compact_paths_preserves_image_before_list_like_caption() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    let input = "![x](\n./1) caption\n\n> ![x](\n./2) caption\n\n![y](\n./1.png) caption\n";
+    let ctx = LintContext::new(input, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(ctx.images().len(), 3);
+    assert_eq!(rule.fix(&ctx).unwrap(), input.replace("./1.png", "1.png"));
+}
+
+#[test]
+fn test_compact_paths_preserves_images_before_a_heading() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    for path in ["<./script assets>", "<./script assets/%2e%2e>", "<./div>"] {
+        let content = format!("![x](\n{path})\n\n# After\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(ctx.images().len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+}
+
+#[test]
+fn test_compact_paths_reports_reference_images_once_at_the_definition() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("img.png"), "PNG").unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    let content = "[[a ![x|y] more]] ![alt][x|y]\n\n[x|y]: ./img.png\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let warnings = rule.check(&ctx).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].line, 3);
+    assert_eq!(rule.fix(&ctx).unwrap(), content.replace("./img.png", "img.png"));
+}
+
+#[test]
 fn test_compact_paths_image_fix_byte_range_targets_url_only() {
     let temp_dir = tempdir().unwrap();
     let base_path = temp_dir.path();
 
     fs::write(base_path.join("img.png"), "PNG").unwrap();
 
-    let content = "![alt](./img.png)\n";
+    let content = "![图 ./img.png](<./img.png> \"./img.png\")\n";
 
     let config = make_compact_paths_config();
     let rule = MD057ExistingRelativeLinks::from_config_struct(config).with_path(base_path);
@@ -3041,10 +3171,75 @@ fn test_compact_paths_image_fix_byte_range_targets_url_only() {
     assert_eq!(compact_warnings.len(), 1);
 
     let fix = compact_warnings[0].fix.as_ref().expect("Should have a fix");
-    let replaced_text = &content[fix.range.clone()];
+    let start = "![图 ./img.png](<".len();
+    assert_eq!(fix.range, start..start + "./img.png".len());
+    assert_eq!(rule.fix(&ctx).unwrap(), "![图 ./img.png](<img.png> \"./img.png\")\n");
+}
+
+#[test]
+fn test_compact_paths_image_destination_on_a_continuation_line() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("img.png"), "PNG").unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    for ending in ["\n", "\r\n"] {
+        let content = format!("> ![图]({ending}> <./img.png> \"title\"){ending}");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert_eq!((warning.line, warning.column), (2, 4));
+        assert_eq!((warning.end_line, warning.end_column), (2, 13));
+        assert_eq!(rule.fix(&ctx).unwrap(), content.replace("./img.png", "img.png"));
+    }
+}
+
+#[test]
+fn test_compact_paths_image_decoded_destination_never_edits_matching_prose() {
+    let dir = tempdir().unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    for (written, parsed, filename) in [
+        (".&#47;img.png", "./img.png", "img.png"),
+        (r"./a\(b\).png", "./a(b).png", "a(b).png"),
+    ] {
+        fs::write(dir.path().join(filename), "PNG").unwrap();
+        let prefix = format!("![{parsed}](");
+        let content = format!("{prefix}{written} \"{parsed}\")\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "{content}");
+        let warning = &warnings[0];
+        assert_eq!(warning.column, prefix.len() + 1);
+        assert_eq!(warning.end_column, prefix.len() + written.len() + 1);
+        assert!(warning.fix.is_none());
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+}
+
+#[test]
+fn test_compact_paths_does_not_suggest_an_unbalanced_destination() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a(b.png"), "PNG").unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    // Dropping the escape would turn the proposed destination into plain text.
+    let input = "![./a(b.png](./a\\(b.png) [link](./a\\(b.png)\n\n[pic]: ./a\\(b.png\n";
+    let ctx = LintContext::new(input, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(ctx.images().len(), 1);
+    assert_eq!(ctx.links().len(), 1);
+    assert!(rule.check(&ctx).unwrap().is_empty());
+    assert_eq!(rule.fix(&ctx).unwrap(), input);
+}
+
+#[test]
+fn test_compact_paths_nested_images_get_distinct_edits() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("img.png"), "PNG").unwrap();
+    let rule = MD057ExistingRelativeLinks::from_config_struct(make_compact_paths_config()).with_path(dir.path());
+    let input = "![![./img.png](./img.png) and ./img.png](./img.png \"./img.png\")\n";
+    let ctx = LintContext::new(input, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(rule.check(&ctx).unwrap().len(), 2);
     assert_eq!(
-        replaced_text, "./img.png",
-        "Fix range should cover the URL './img.png', not '{replaced_text}'"
+        rule.fix(&ctx).unwrap(),
+        "![![./img.png](img.png) and ./img.png](img.png \"./img.png\")\n"
     );
 }
 
@@ -4026,4 +4221,109 @@ mod wrapped_in_containers {
             }
         }
     }
+}
+
+// =============================================================================
+// Documentation-tool destinations wrapped in backticks (ExDoc auto-links)
+// =============================================================================
+
+fn md057_messages(content: &str, html_comments: bool) -> Vec<String> {
+    let temp_dir = tempdir().unwrap();
+    let config = rumdl_lib::rules::MD057Config {
+        html_comments,
+        ..Default::default()
+    };
+    let rule = MD057ExistingRelativeLinks::from_config_struct(config).with_path(temp_dir.path());
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    rule.check(&ctx)
+        .unwrap()
+        .into_iter()
+        .map(|w| format!("{}:{}", w.line, w.message))
+        .collect()
+}
+
+#[test]
+fn test_backtick_destination_with_fragment_is_not_a_file() {
+    let content = "# T\n\n[timeout values](`m:Enviable#fetch_env_as_timeout/1-timeout-values`)\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_reference_definition_is_not_a_file() {
+    let content = "# T\n\n[a][timeout] and [timeout] and [b][plain]\n\n\
+                   [timeout]: `m:Enviable#fetch_env_as_timeout/1-timeout-values`\n\
+                   [plain]: `m:Enviable`\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_angle_and_titled_forms() {
+    let content = "# T\n\n[a](<`m:Mod#frag`>)\n\n[b](`m:Mod#frag` \"title\")\n\n[c](<`m:Mod`> 'title')\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_image_with_fragment() {
+    let content = "# T\n\n![alt](`m:Mod#frag`)\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_in_html_comment_link() {
+    let content = "# T\n\n<!-- [a](`m:Mod#frag`) -->\n";
+    assert_eq!(md057_messages(content, true), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_in_containers() {
+    let content =
+        "# T\n\n- item [a](`m:Mod#frag`)\n  - nested [b][r]\n\n> quote [c](`m:Mod#frag`)\n\n[r]: `m:Mod#frag`\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_wrapped_path_with_fragment_stays_skipped() {
+    let content = "# T\n\n[a](`m:Mod`#frag)\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_destination_that_merely_contains_a_backtick_is_still_checked() {
+    let content = "# T\n\n\
+                   [a](`a`.md)\n\n\
+                   [b](docs/`a`)\n\n\
+                   [c](`a`b)\n\n\
+                   [d](`m:Mod)\n\n\
+                   [e](`)\n\n\
+                   [f][r]\n\n\
+                   [r]: `a`.md\n";
+    let messages = md057_messages(content, false);
+    let expected = [
+        "3:Relative link '`a`.md' does not exist",
+        "5:Relative link 'docs/`a`' does not exist",
+        "7:Relative link '`a`b' does not exist",
+        "9:Relative link '`m:Mod' does not exist",
+        "11:Relative link '`' does not exist",
+        "15:Relative link '`a`.md' does not exist",
+    ];
+    assert_eq!(messages, expected, "{messages:#?}");
+}
+
+#[test]
+fn test_missing_file_still_reported_beside_backtick_destinations() {
+    let content = "# T\n\n[a](`m:Mod#frag`)\n[b](missing.md)\n";
+    let messages = md057_messages(content, false);
+    assert_eq!(messages, ["4:Relative link 'missing.md' does not exist"]);
+}
+
+#[test]
+fn test_backtick_destination_is_not_recorded_as_a_link_target() {
+    use rumdl_lib::workspace_index::FileIndex;
+    let content = "# T\n\n[a](`m:Mod#frag`)\n\n[r]: `m:Mod#frag`\n\n![i](`m:Mod#frag`)\n\n[k](kept.md)\n";
+    let rule = MD057ExistingRelativeLinks::new();
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let mut index = FileIndex::new();
+    rule.contribute_to_index(&ctx, &mut index);
+    let targets: Vec<&str> = index.md057_link_targets.iter().map(|t| t.target.as_str()).collect();
+    assert_eq!(targets, ["kept.md"]);
 }

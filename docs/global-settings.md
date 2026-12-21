@@ -245,6 +245,11 @@ Current opt-in rules:
 | MD080 | Heading anchor collision     |
 | MD082 | No empty sections            |
 | MD096 | Table row sorting            |
+| MD097 | Plain table headers          |
+| MD098 | Blanket disable              |
+| MD099 | Literal Unicode              |
+| MD100 | Unnecessary escape           |
+| MD102 | Link boundaries              |
 
 ```toml
 [global]
@@ -563,9 +568,9 @@ disable = ["MD013", "MD033", "MD041"]
 - Rule IDs are case-insensitive but conventionally uppercase
 - `disable = ["all"]` disables every rule; only rules listed in `enable` (if set) are active
 - Commonly disabled rules include:
-  - `MD013`: Line length (for projects with longer lines)
-  - `MD033`: Inline HTML (for projects that use HTML in Markdown)
-  - `MD041`: First line heading (for files that don't start with headings)
+    - `MD013`: Line length (for projects with longer lines)
+    - `MD033`: Inline HTML (for projects that use HTML in Markdown)
+    - `MD041`: First line heading (for files that don't start with headings)
 - Disabling always wins over enabling: if a rule appears in both `enable` and `disable`, it is disabled
 - CLI `--disable` replaces the config file's `disable` list; use [`extend-disable`](#extend-disable) in the config file for values that shouldn't be overridden by CLI
 
@@ -685,10 +690,10 @@ Alternatively, use separate entries (more verbose but equivalent):
 - Rule IDs are case-insensitive but conventionally uppercase
 - More specific patterns take precedence over general ones
 - Useful for handling special files like:
-  - `README.md` files (often contain badges, HTML, custom formatting)
-  - Generated documentation (API docs, changelogs)
-  - Table of contents files (`SUMMARY.md`, `TOC.md`)
-  - Legacy or third-party documentation
+    - `README.md` files (often contain badges, HTML, custom formatting)
+    - Generated documentation (API docs, changelogs)
+    - Table of contents files (`SUMMARY.md`, `TOC.md`)
+    - Legacy or third-party documentation
 - Combines with global `enable`/`disable` settings
 
 **Behavior**:
@@ -786,7 +791,8 @@ exclude = [
 
 **Supported Patterns**:
 
-- `directory/` - Exclude every directory with this name, at any depth
+- `name` - Exclude every file and directory with this name, at any depth
+- `directory/` - Exclude every directory with this name, at any depth, but not a file
 - `**/*.ext` - Exclude all files with extension in any subdirectory
 - `*.pattern` - Exclude files matching pattern in any directory
 - `path/**/file` - Exclude specific files in any subdirectory of path
@@ -1025,6 +1031,8 @@ The aliases `"azure-devops"`, `"azure"`, and `"ado"` map to `"azure_devops"`.
 
 **Behavior**:
 
+- Without this setting, rumdl picks a flavor per file: pages of an MkDocs or Zensical site get `mkdocs`, and some file names imply one
+- Setting `flavor`, even to `"standard"`, turns the site detection off (see [Auto-Detection](flavors.md#auto-detection))
 - The `standard` flavor is based on CommonMark 0.31.2 with widely-adopted GFM extensions enabled by default
 - Each flavor adjusts specific rule behavior where that system differs from standard Markdown
 - See [Flavors Overview](flavors.md) for detailed rule adjustments per flavor
@@ -1217,7 +1225,7 @@ cache = false  # Disable caching
 **Usage Notes**:
 
 - Caching significantly speeds up repeated linting of unchanged files
-- Cache is automatically invalidated when file content changes
+- Cache is automatically invalidated when file content, configuration, or the file's flavor changes
 - Disable caching during development when debugging rule changes
 - Use `--no-cache` CLI flag for one-time cache bypass without changing config
 
@@ -1247,17 +1255,20 @@ cache-dir = "~/.cache/rumdl"    # Shared across projects
 ```
 
 See [Paths and the Home Directory](#paths-and-the-home-directory). A relative
-path resolves against the project root.
+path resolves against the project root (the directory containing the active
+config file), or the current working directory if no config file is found. When
+`--config` is passed explicitly, the default `.rumdl_cache` resolves against the
+current working directory instead of the config file's directory.
 
 **Behavior**:
 
 - Cache files are stored in this directory
 - Directory is created automatically if it doesn't exist
-- Each file's cache entry is based on its content hash
+- Each file's cache entry is based on its content hash and the flavor it is linted as
 
 **Usage Notes**:
 
-- Default `.rumdl_cache` is relative to the current working directory
+- Default `.rumdl_cache` resolves against the project root for auto-discovered configs, and against the current working directory when `--config` is explicit or no config is found
 - Use absolute paths for consistent behavior across different working directories
 - Consider adding the cache directory to `.gitignore`
 - Environment variable `RUMDL_CACHE_DIR` can override config file settings
@@ -1682,7 +1693,7 @@ find . -name "*.md" -o -name "*.markdown" | head -10
 
 ```yaml
 - repo: https://github.com/rvben/rumdl-pre-commit
-  rev: v0.3.10
+  rev: v0.4.3
   hooks:
     - id: rumdl
       args: [--config=.rumdl.toml]

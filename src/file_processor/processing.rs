@@ -1,11 +1,13 @@
 //! Core file processing, fix application, and fixability checks.
 
-use crate::cache::{DependencyFingerprint, LintCache};
+use crate::cache::LintCache;
 use crate::formatter;
 use colored::*;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::doc_comment_lint::is_rust_source;
-use rumdl_lib::rule::{FixCapability, LintWarning, Rule};
+use rumdl_lib::document_run::{DocumentAnalysis, DocumentFormatResult, DocumentRun};
+use rumdl_lib::rule::{CacheDependency, FixCapability, LintWarning, Rule};
+use rumdl_lib::rules::rules_reconfigured_by_document_at_path;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +16,8 @@ use rumdl_lib::code_block_tools::processor::ProcessorError;
 
 use super::discovery::{AuxiliaryExecutionPlan, RuleSets, discovered_display_path, resolve_discovered_display_path};
 use super::embedded::{
-    format_embedded_markdown_blocks, has_fenced_code_blocks, markdown_code_blocks, should_format_embedded_markdown,
-    should_lint_embedded_markdown,
+    format_embedded_markdown_blocks, has_fenced_code_blocks, markdown_code_blocks_for_flavor,
+    should_format_embedded_markdown, should_lint_embedded_markdown,
 };
 use super::fix_reporting::reconcile_fixed_warnings;
 use rumdl_lib::utils::bom::strip_bom;
@@ -120,25 +122,6 @@ pub struct FileProcessResult {
     pub config_warning: bool,
 }
 
-pub fn is_rule_actually_fixable(config: &rumdl_config::Config, rule_name: &str) -> bool {
-    // Check unfixable list
-    if config
-        .global
-        .unfixable
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(rule_name))
-    {
-        return false;
-    }
-
-    // Check fixable list if specified
-    if !config.global.fixable.is_empty() {
-        return config.global.fixable.iter().any(|r| r.eq_ignore_ascii_case(rule_name));
-    }
-
-    true
-}
-
 /// Check if a rule is fixable via CLI (considers both config AND rule's fix_capability)
 ///
 /// A rule is CLI-fixable if:
@@ -163,7 +146,7 @@ pub fn is_rule_cli_fixable_in(
     rule_name: &str,
 ) -> bool {
     // First check config-based fixability
-    if !is_rule_actually_fixable(config, rule_name) {
+    if !rumdl_lib::fix_coordinator::config_allows_fix(config, rule_name) {
         return false;
     }
 
@@ -176,8 +159,6 @@ pub fn is_rule_cli_fixable_in(
         .find(|r| r.name().eq_ignore_ascii_case(rule_name))
         .is_none_or(|r| r.fix_capability() != FixCapability::Unfixable)
 }
-
-pub use rumdl_lib::rules::rules_reconfigured_by_document;
 
 /// Lint (and, per `fix_mode`, fix) one file and report the outcome.
 ///
@@ -210,6 +191,7 @@ pub fn process_file_with_formatter(
     write_plan: Option<&super::PreflightPlan>,
     format_only: bool,
     check_only: bool,
+    reflow_hint: Option<&super::ReflowHint>,
 ) -> FileProcessResult {
     let check_only = check_only
         && format_only
@@ -238,6 +220,7 @@ pub fn process_file_with_formatter(
             write_plan,
             format_only,
             check_only,
+            reflow_hint,
         )
     }));
     match outcome {
@@ -294,6 +277,7 @@ fn process_file_with_formatter_inner(
     write_plan: Option<&super::PreflightPlan>,
     format_only: bool,
     check_only: bool,
+    reflow_hint: Option<&super::ReflowHint>,
 ) -> FileProcessResult {
     let formatter = std::cell::LazyCell::new(|| output_format.create_formatter());
 
@@ -302,19 +286,20 @@ fn process_file_with_formatter_inner(
     let display_path =
         std::cell::LazyCell::new(|| resolve_discovered_display_path(file_path, show_full_path, project_root));
 
+    let needs_index = workspace_index.is_some() && !is_rust_source(Path::new(file_path));
     let ProcessFileResult {
         warnings: all_warnings,
         mut content,
         total_warnings,
         fixable_warnings,
         line_ending_map,
-        file_index,
-        file_index_reused,
+        mut file_index,
+        mut file_index_reused,
         errored,
         inline_config_warning,
         lossy,
         mut prepared_fix,
-        mut prepared_remaining_warnings,
+        mut prepared_analysis,
         format_stable,
         format_probe_changed,
     } = process_file_with_index(
@@ -450,7 +435,12 @@ fn process_file_with_formatter_inner(
 
     // The rules this document configures itself, which is what decides whether its
     // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document(&rule_sets.document, config, strip_bom(&content));
+    let document_rules = rules_reconfigured_by_document_at_path(
+        &rule_sets.document,
+        config,
+        strip_bom(&content),
+        Some(Path::new(file_path)),
+    );
 
     // Compute filtered rules based on per-file-ignores. The fix coordinator, embedded
     // markdown formatting, and Rust doc-comment formatting all run against this set so
@@ -483,7 +473,7 @@ fn process_file_with_formatter_inner(
         let has_embedded = rule_sets.auxiliary.format
             && !filtered_rule_sets.embedded_markdown.is_empty()
             && has_fenced_code_blocks(strip_bom(&content))
-            && markdown_code_blocks(strip_bom(&content))
+            && markdown_code_blocks_for_flavor(strip_bom(&content), config.get_flavor_for_file(Path::new(file_path)))
                 .iter()
                 .any(|block| !block.code.trim().is_empty());
 
@@ -538,6 +528,40 @@ fn process_file_with_formatter_inner(
         }
     }
 
+    // Unchanged files keep their findings without rerunning external tools.
+    let remaining_after_fixes = |content: &str, changed: bool, prepared| {
+        if !changed {
+            return (all_warnings.clone(), None);
+        }
+        let mut analysis = relint_fixed_file_content(
+            content,
+            file_path,
+            &rule_sets.document,
+            &filtered_rule_sets,
+            config,
+            prepared,
+        );
+        // MD074 reports once per project. Rechecking a page cannot repair
+        // its navigation. A newly exposed conflict excludes all other rules.
+        if analysis.file_index.flavor == rumdl_config::MarkdownFlavor::MkDocs
+            && !analysis
+                .warnings
+                .iter()
+                .any(|w| matches!(w.rule_name.as_deref(), Some("MD074" | "MD092")))
+        {
+            analysis.warnings.extend(
+                all_warnings
+                    .iter()
+                    .filter(|w| {
+                        w.rule_name.as_deref() == Some("MD074")
+                            && !analysis.file_index.is_rule_disabled_at_line("MD074", w.line)
+                    })
+                    .cloned(),
+            );
+        }
+        (analysis.warnings, Some(analysis.file_index))
+    };
+
     // Handle diff mode or fix mode
     if diff {
         // In diff mode, apply fixes to a copy and show diff
@@ -567,7 +591,7 @@ fn process_file_with_formatter_inner(
         );
         let blocks_formatted = auxiliary.blocks_formatted;
         if blocks_formatted > 0 {
-            prepared_remaining_warnings = None;
+            prepared_analysis = None;
         }
         let tool_failed = auxiliary.tool_failed();
 
@@ -585,15 +609,7 @@ fn process_file_with_formatter_inner(
         // a rule can fix without attaching a fix to its finding, and one
         // configured as unfixable attaches a fix the run never applies.
         let reconciliation = (total_warnings > 0).then(|| {
-            let remaining_warnings = remaining_after_fixes(
-                &content,
-                file_path,
-                &filtered_rule_sets,
-                config,
-                &all_warnings,
-                content_changed,
-                prepared_remaining_warnings.take(),
-            );
+            let (remaining_warnings, _) = remaining_after_fixes(&content, content_changed, prepared_analysis.take());
             reconcile_fixed_warnings(&all_warnings, &remaining_warnings, &original_content, &content)
         });
 
@@ -699,7 +715,7 @@ fn process_file_with_formatter_inner(
         );
         let blocks_formatted = auxiliary.blocks_formatted;
         if blocks_formatted > 0 {
-            prepared_remaining_warnings = None;
+            prepared_analysis = None;
         }
         let mut tool_failed = auxiliary.tool_failed();
 
@@ -713,7 +729,7 @@ fn process_file_with_formatter_inner(
         }
         let mut content_changed = !aborted && (document_changed || blocks_formatted > 0);
 
-        // Write fixed content back to file
+        let mut staged = None;
         if content_changed {
             // Denormalize back to original line ending before writing
             let content_to_write = line_ending_map.restore_fixed(&original_content, &content).into_owned();
@@ -722,7 +738,7 @@ fn process_file_with_formatter_inner(
             // write can never truncate the user's file: the original is only
             // ever replaced wholesale, never edited in place.
             if let Some(plan) = write_plan {
-                plan.stage(Path::new(file_path), content_to_write.into_bytes());
+                staged = Some((plan, content_to_write.into_bytes()));
             } else if let Err(err) =
                 rumdl_lib::utils::atomic_write::write_atomically(Path::new(file_path), content_to_write.as_bytes())
             {
@@ -738,6 +754,33 @@ fn process_file_with_formatter_inner(
                     );
                 }
             }
+        }
+
+        let (remaining_warnings, fixed_index) = if total_warnings > 0 {
+            remaining_after_fixes(&content, content_changed, prepared_analysis.take())
+        } else {
+            // Auxiliary formatters can change a clean document. Index its new
+            // positions without running any lint rules or external tools again.
+            let index = (content_changed && needs_index).then(|| {
+                rumdl_lib::build_file_index_only_for_selection(
+                    &content,
+                    &rule_sets.document,
+                    config.get_flavor_for_file(Path::new(file_path)),
+                    Some(PathBuf::from(file_path)),
+                    config,
+                )
+            });
+            (Vec::new(), index)
+        };
+
+        // Until preflight commits a write, the original index (possibly in
+        // the workspace cache) still describes the file on disk.
+        let fixed_index = fixed_index.filter(|_| needs_index);
+        if let Some((plan, bytes)) = staged {
+            plan.stage(Path::new(file_path), bytes, fixed_index);
+        } else if let Some(index) = fixed_index {
+            file_index = index;
+            file_index_reused = false;
         }
 
         // A silent formatting request has no diagnostic report to reconcile.
@@ -761,19 +804,19 @@ fn process_file_with_formatter_inner(
             };
         }
 
-        // Re-lint the fixed content to see which warnings remain.
-        let remaining_warnings = remaining_after_fixes(
-            &content,
-            file_path,
-            &filtered_rule_sets,
-            config,
-            &all_warnings,
-            content_changed,
-            prepared_remaining_warnings.take(),
-        );
-
         let reconciliation = reconcile_fixed_warnings(&all_warnings, &remaining_warnings, &original_content, &content);
         let summary_issues_fixed = reconciliation.fixed_count();
+
+        if let Some(hint) = reflow_hint {
+            let path = Some(Path::new(file_path));
+            hint.observe(
+                &content,
+                &remaining_warnings,
+                &filtered_rule_sets.document,
+                config,
+                path,
+            );
+        }
 
         // Show fix results in streaming output
         if !silent {
@@ -882,77 +925,50 @@ fn process_file_with_formatter_inner(
     }
 }
 
-/// Lint the fixed content to see which warnings remain.
-///
-/// `rule_sets` are the ones the fix pass ran, already filtered by per-file ignores.
-/// Going through the same entry point the pre-fix pass uses keeps the two sets of
-/// warnings comparable: inline config, kramdown blocks, severity overrides and the
-/// rules that report on a whole document are all handled identically.
+/// Keep diagnostics and index together so both describe the final text.
 fn relint_fixed_file_content(
     content: &str,
     file_path: &str,
-    rule_sets: &RuleSets,
+    document_rules: &[Box<dyn Rule>],
+    filtered: &RuleSets,
     config: &rumdl_config::Config,
-) -> Vec<rumdl_lib::rule::LintWarning> {
-    // A Rust file is linted through the markdown in its doc comments and nothing
-    // else. Handing its source to the markdown linter reports on the Rust code
-    // itself, and those findings are not in the file: an `.rs` file whose doc
-    // comment was fixed gained an MD041 for its first line of code.
+    prepared: Option<Box<DocumentAnalysis>>,
+) -> DocumentAnalysis {
     if is_rust_source(Path::new(file_path)) {
-        return rumdl_lib::doc_comment_lint::check_doc_comment_blocks(content, &rule_sets.document, config);
+        return DocumentAnalysis {
+            warnings: rumdl_lib::doc_comment_lint::check_doc_comment_blocks(content, &filtered.document, config),
+            file_index: Default::default(),
+        };
     }
 
-    let run =
-        rumdl_lib::document_run::DocumentRun::new(content, &rule_sets.document, config).file_path(Path::new(file_path));
-    let run = if rule_sets.auxiliary.relint && should_lint_embedded_markdown(&config.code_block_tools) {
-        run.embedded_markdown(&rule_sets.embedded_markdown)
+    let mut analysis = if let Some(prepared) = prepared.filter(|_| filtered.auxiliary.lint == filtered.auxiliary.relint)
+    {
+        *prepared
     } else {
-        run
+        // DocumentRun applies per-file ignores to diagnostics. It needs the
+        // full selection to export anchors even for an ignored link target.
+        let run = DocumentRun::new(content, document_rules, config).file_path(Path::new(file_path));
+        let run = if filtered.auxiliary.relint && should_lint_embedded_markdown(&config.code_block_tools) {
+            run.embedded_markdown(&filtered.embedded_markdown)
+        } else {
+            run
+        };
+        let (warnings, file_index) = run.analyze_raw();
+        DocumentAnalysis {
+            warnings: warnings.unwrap_or_default(),
+            file_index,
+        }
     };
-    let mut warnings = run.analyze_raw().0.unwrap_or_default();
     let relint_plan = AuxiliaryExecutionPlan {
-        lint: rule_sets.auxiliary.relint,
+        lint: filtered.auxiliary.relint,
         format: false,
         relint: false,
     };
-    // The check pass already reported any tool that could not run, so the
-    // re-lint's own account of the same failure is not repeated.
-    warnings.extend(auxiliary_warnings(content, file_path, &rule_sets.embedded_markdown, relint_plan, config).warnings);
-    warnings
-}
-
-/// The warnings a file still has once its fix run is done.
-///
-/// A run that changed no bytes fixed nothing, so the file still says exactly what
-/// it was reported to say and the answer is already in hand. Asking again is a
-/// second full lint of every file a run left alone, external code-block tools
-/// included, to be told what it was told before the fix pass.
-fn remaining_after_fixes(
-    content: &str,
-    file_path: &str,
-    rule_sets: &RuleSets,
-    config: &rumdl_config::Config,
-    all_warnings: &[rumdl_lib::rule::LintWarning],
-    content_changed: bool,
-    prepared: Option<Vec<LintWarning>>,
-) -> Vec<rumdl_lib::rule::LintWarning> {
-    if content_changed {
-        if let Some(mut warnings) = prepared.filter(|_| rule_sets.auxiliary.lint == rule_sets.auxiliary.relint) {
-            let relint_plan = AuxiliaryExecutionPlan {
-                lint: rule_sets.auxiliary.relint,
-                format: false,
-                relint: false,
-            };
-            warnings.extend(
-                auxiliary_warnings(content, file_path, &rule_sets.embedded_markdown, relint_plan, config).warnings,
-            );
-            warnings
-        } else {
-            relint_fixed_file_content(content, file_path, rule_sets, config)
-        }
-    } else {
-        all_warnings.to_vec()
-    }
+    // The check pass already reported any tool that could not run.
+    analysis
+        .warnings
+        .extend(auxiliary_warnings(content, file_path, &filtered.embedded_markdown, relint_plan, config).warnings);
+    analysis
 }
 
 /// What `apply_auxiliary_fixes` managed to do.
@@ -1036,7 +1052,9 @@ fn apply_auxiliary_fixes_to_analysis(
     // setting also enables it, preserving existing configurations.
     // `embedded_markdown` respects per-file-ignores for the embedded content.
     if !rule_sets.embedded_markdown.is_empty() && should_format_embedded_markdown(&config.code_block_tools) {
-        let outcome = format_embedded_markdown_blocks(content, &rule_sets.embedded_markdown, config);
+        let flavor = config.get_flavor_for_file(Path::new(file_path));
+        let embedded_config = rumdl_lib::embedded_lint::embedded_config(config, flavor);
+        let outcome = format_embedded_markdown_blocks(content, &rule_sets.embedded_markdown, &embedded_config);
         blocks_formatted += outcome.formatted;
         if !silent {
             for refusal in &outcome.refused {
@@ -1194,7 +1212,7 @@ pub struct ProcessFileResult {
     /// for a binary file), so nothing may be fixed or written back.
     pub lossy: bool,
     prepared_fix: Option<Result<(String, rumdl_lib::fix_coordinator::FixResult), String>>,
-    prepared_remaining_warnings: Option<Vec<LintWarning>>,
+    prepared_analysis: Option<Box<DocumentAnalysis>>,
     format_stable: bool,
     /// A status-only formatter observed its first actual native rewrite. Its
     /// temporary output is never used as a complete formatting result or cache.
@@ -1204,14 +1222,45 @@ pub struct ProcessFileResult {
 pub struct CacheHashes {
     pub config_hash: String,
     pub rules_hash: String,
+    pub indexing_config: [u8; 32],
     check_rules_hash: Option<String>,
 }
 
 impl CacheHashes {
+    /// Two paths with identical bytes can have different lint reports. Keep
+    /// both cache entries when their effective per-file ignores differ.
+    fn report_key<'a>(
+        rules_hash: &'a str,
+        config: &rumdl_config::Config,
+        ignored: &std::collections::HashSet<String>,
+    ) -> Cow<'a, str> {
+        if config.per_file_ignores.is_empty() {
+            return Cow::Borrowed(rules_hash);
+        }
+        // Include the empty set too, so a report cached without resolving
+        // path settings cannot stand in for a file with no matching pattern.
+        let mut names: Vec<_> = ignored.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        let mut key = blake3::Hasher::new();
+        key.update(rules_hash.as_bytes());
+        for name in names {
+            key.update(&[0]);
+            key.update(name.as_bytes());
+        }
+        Cow::Owned(key.finalize().to_hex().to_string())
+    }
+
     pub fn new(config: &rumdl_config::Config, rule_sets: &RuleSets) -> Self {
+        let config_hash = LintCache::hash_config(config);
+        let rules_hash = Self::hash_rule_sets(rule_sets, config);
+        // Only document rules contribute to the index. Check and fix can
+        // share it even when their auxiliary tool phases differ.
+        let document_hash = LintCache::hash_rules(&rule_sets.document);
+        let indexing_config = blake3::hash(format!("{config_hash}:{document_hash}").as_bytes());
         Self {
-            config_hash: LintCache::hash_config(config),
-            rules_hash: Self::hash_rule_sets(rule_sets, config),
+            config_hash,
+            rules_hash,
+            indexing_config: *indexing_config.as_bytes(),
             check_rules_hash: Self::hash_check_rule_sets(rule_sets, config),
         }
     }
@@ -1264,8 +1313,13 @@ impl CacheHashes {
 
 // Every CLI rule comes from the built-in registry. MD051 and MD074 only report;
 // MD057 is the built-in formatter that can rewrite based on other files.
-fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_config::Config, content: &str) -> bool {
-    let overrides = rules_reconfigured_by_document(rules, config, content);
+fn formatting_has_filesystem_fixes(
+    rules: &[Box<dyn Rule>],
+    config: &rumdl_config::Config,
+    content: &str,
+    path: &Path,
+) -> bool {
+    let overrides = rules_reconfigured_by_document_at_path(rules, config, content, Some(path));
     rules.iter().any(|rule| {
         let effective = overrides
             .iter()
@@ -1273,8 +1327,46 @@ fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_confi
             .unwrap_or(rule);
         effective.as_any().is::<rumdl_lib::rules::MD057ExistingRelativeLinks>()
             && effective.fix_capability() != FixCapability::Unfixable
-            && is_rule_actually_fixable(config, effective.name())
+            && rumdl_lib::fix_coordinator::config_allows_fix(config, effective.name())
     })
+}
+
+/// The dependency state of the rules that apply to a file, as one value for
+/// the lint cache.
+///
+/// The rules give their states in rule order. One `Unavailable` state makes the
+/// whole state `Unavailable`. One fingerprint passes through unchanged, so a
+/// cache entry from one rule keeps the value that the rule gave before. Two or
+/// more fingerprints are hashed together with the names of their rules.
+fn combined_cache_dependency(
+    rules: &[&dyn Rule],
+    source_file: &Path,
+    flavor: rumdl_config::MarkdownFlavor,
+    file_index: Option<&rumdl_lib::workspace_index::FileIndex>,
+) -> CacheDependency {
+    let mut fingerprints = Vec::new();
+    for rule in rules {
+        match rule.cache_dependency_fingerprint(source_file, flavor, file_index) {
+            CacheDependency::NotRequired => {}
+            CacheDependency::Unavailable => return CacheDependency::Unavailable,
+            CacheDependency::Fingerprint(fingerprint) => fingerprints.push((rule.name(), fingerprint)),
+        }
+    }
+    if fingerprints.len() <= 1 {
+        return fingerprints
+            .pop()
+            .map_or(CacheDependency::NotRequired, |(_, fingerprint)| {
+                CacheDependency::Fingerprint(fingerprint)
+            });
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (name, fingerprint) in &fingerprints {
+        for part in [name.as_bytes(), fingerprint.as_bytes()] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    CacheDependency::Fingerprint(hasher.finalize().to_hex().to_string())
 }
 
 /// Process a file and return both warnings and FileIndex for cross-file aggregation
@@ -1303,7 +1395,22 @@ pub fn process_file_with_index(
         // carries a `\\?\` verbatim prefix and a long name while the cwd may be
         // an 8.3 short name. It also normalizes separators to `/`.
         let display_path = discovered_display_path(file_path, None);
-        println!("Processing file: {display_path}");
+        let mut header = format!("Processing file: {display_path}");
+        // Say what chose a flavor other than the default, so a file linted
+        // under an unexpected one shows which setting or site to look at.
+        let resolution = config.resolve_flavor(Path::new(file_path));
+        let source = match resolution.source {
+            rumdl_config::FlavorSource::DocsProject(site) => {
+                rumdl_config::FlavorSource::DocsProject(discovered_display_path(&site.to_string_lossy(), None).into())
+            }
+            source => source,
+        };
+        if source != rumdl_config::FlavorSource::Default {
+            header.push_str(&format!("\n  Flavor: {} ({source})", resolution.flavor));
+        }
+        // One write, so files processed in parallel cannot print between the
+        // header and the flavor line that belongs to it.
+        println!("{header}");
     }
 
     let empty_result = ProcessFileResult {
@@ -1321,7 +1428,7 @@ pub fn process_file_with_index(
         inline_config_warning: false,
         lossy: false,
         prepared_fix: None,
-        prepared_remaining_warnings: None,
+        prepared_analysis: None,
         format_stable: false,
         format_probe_changed: false,
     };
@@ -1486,7 +1593,8 @@ pub fn process_file_with_index(
         // Never let a format-only result populate the ordinary diagnostic cache.
         // MD057 can rewrite from filesystem state; inline settings can enable it.
         let format_hashes = cache.as_ref().and_then(|_| {
-            (!formatting_has_filesystem_fixes(rules, config, content)).then(|| match cache_hashes {
+            (!formatting_has_filesystem_fixes(rules, config, content, Path::new(file_path))).then(|| match cache_hashes
+            {
                 Some(hashes) => (
                     Cow::Borrowed(hashes.config_hash.as_str()),
                     Cow::Borrowed(hashes.rules_hash.as_str()),
@@ -1499,28 +1607,28 @@ pub fn process_file_with_index(
         });
         if let (Some(cache), Some((config_hash, rules_hash))) = (&cache, &format_hashes) {
             let file_hash = LintCache::hash_content(content);
-            let stable = cache.format_is_stable(file_path, &file_hash, config_hash, rules_hash);
+            let flavor = config.get_flavor_for_file(Path::new(file_path));
+            let stable = cache.format_is_stable(file_path, &file_hash, flavor, config_hash, rules_hash);
             // A preceding check may already have done all this work. A complete
             // empty report also takes the existing formatter's no-work gate.
             // Filesystem-dependent fixes were excluded above; report-only
-            // findings cannot change the bytes this request consumes.
+            // findings cannot change the bytes this request consumes. The
+            // cache key already holds this file's flavor; per-file ignores
+            // vary by path, so another file's report counts only without them.
             let accepts_source = |source: Option<&str>| {
-                source.is_some_and(|source| {
-                    source == file_path
-                        || (config.per_file_ignores.is_empty()
-                            && config.per_file_flavor.is_empty()
-                            && config.get_flavor_for_file(Path::new(source))
-                                == config.get_flavor_for_file(Path::new(file_path)))
-                })
+                source.is_some_and(|source| source == file_path || config.per_file_ignores.is_empty())
+            };
+            let has_empty_report = |hash: &str| {
+                let key = CacheHashes::report_key(hash, config, &ignored_rules_for_file);
+                cache.has_empty_lint_report(&file_hash, flavor, config_hash, &key, accepts_source)
             };
             let checked_clean = !stable
-                && (cache.has_empty_lint_report(&file_hash, config_hash, rules_hash, accepts_source) || {
+                && (has_empty_report(rules_hash) || {
                     let check_hash = match cache_hashes {
                         Some(hashes) => hashes.check_rules_hash.as_deref().map(Cow::Borrowed),
                         None => CacheHashes::hash_check_rule_sets(rule_sets, config).map(Cow::Owned),
                     };
-                    check_hash
-                        .is_some_and(|hash| cache.has_empty_lint_report(&file_hash, config_hash, &hash, accepts_source))
+                    check_hash.is_some_and(|hash| has_empty_report(&hash))
                 });
             if stable || checked_clean {
                 return ProcessFileResult {
@@ -1558,9 +1666,15 @@ pub fn process_file_with_index(
         }
         if let (Some(cache), Some((config_hash, rules_hash)), Ok(result)) = (&cache, &format_hashes, &result)
             && result.converged
-            && !formatting_has_filesystem_fixes(rules, config, &fixed)
+            && !formatting_has_filesystem_fixes(rules, config, &fixed, Path::new(file_path))
         {
-            cache.set_format_stable(file_path, &LintCache::hash_content(&fixed), config_hash, rules_hash);
+            cache.set_format_stable(
+                file_path,
+                &LintCache::hash_content(&fixed),
+                config.get_flavor_for_file(Path::new(file_path)),
+                config_hash,
+                rules_hash,
+            );
         }
         return ProcessFileResult {
             content: conflict_scan.into_content().into_owned(),
@@ -1573,7 +1687,20 @@ pub fn process_file_with_index(
 
     // The rules this document configures itself, which is what decides whether its
     // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document(&rule_sets.document, config, strip_bom(content));
+    let document_rules = rules_reconfigured_by_document_at_path(
+        &rule_sets.document,
+        config,
+        strip_bom(content),
+        Some(Path::new(file_path)),
+    );
+
+    // MD074 validates the project's navigation and directory contents once
+    // per invocation. A per-page report cannot establish that project state.
+    let cache = cache.filter(|_| {
+        config.get_flavor_for_file(Path::new(file_path)) != rumdl_config::MarkdownFlavor::MkDocs
+            || ignored_rules_for_file.contains("MD074")
+            || !rule_sets.document.iter().any(|rule| rule.name() == "MD074")
+    });
 
     // External-tool verdicts share this entry with Markdown findings. Their
     // effective dependencies are not known, so run them fresh even when the
@@ -1604,15 +1731,20 @@ pub fn process_file_with_index(
         ),
         (None, None) => (Cow::Owned(String::new()), Cow::Owned(String::new())),
     };
+    let rules_hash = CacheHashes::report_key(&rules_hash, config, &ignored_rules_for_file);
     let file_hash = LintCache::hash_content(content);
-    let md057_rule = if ignored_rules_for_file.contains("MD057") {
-        None
-    } else {
-        rule_sets.document.iter().find_map(|rule| {
-            rule.as_any()
-                .downcast_ref::<rumdl_lib::rules::MD057ExistingRelativeLinks>()
+    let dependency_rules: Vec<&dyn Rule> = rule_sets
+        .document
+        .iter()
+        .filter(|rule| !ignored_rules_for_file.contains(rule.name()))
+        .map(|rule| {
+            document_rules
+                .iter()
+                .find(|other| other.name() == rule.name())
+                .unwrap_or(rule)
         })
-    };
+        .map(AsRef::as_ref)
+        .collect();
 
     // Try to get from cache first (lock briefly for cache read)
     // Note: Cache only stores single-file warnings; cross-file checks must run fresh
@@ -1623,23 +1755,19 @@ pub fn process_file_with_index(
         let cached_file_index = workspace_index
             .as_deref()
             .and_then(|index| index.get_file(&canonical_path))
-            .filter(|cached| cached.content_hash == file_hash);
-        let dependency_fingerprint = md057_rule.map(|rule| {
-            cached_file_index
-                .map(|file_index| rule.cache_dependency_fingerprint(Path::new(file_path), flavor, file_index))
-        });
-        let dependency_state = match dependency_fingerprint.as_ref() {
-            None => DependencyFingerprint::NotRequired,
-            Some(None) => DependencyFingerprint::Unavailable,
-            Some(Some(fingerprint)) => DependencyFingerprint::Current(fingerprint),
-        };
+            .filter(|cached| {
+                cached.indexes(&file_hash, flavor)
+                    && cache_hashes.is_some_and(|hashes| cached.indexing_config == Some(hashes.indexing_config))
+            });
+        let dependency = combined_cache_dependency(&dependency_rules, Path::new(file_path), flavor, cached_file_index);
         match rumdl_lib::time_function!(
             "cache: lookup total",
             cache_arc.get_with_reason_for_hash_and_dependencies(
                 &file_hash,
+                flavor,
                 &config_hash,
                 &rules_hash,
-                dependency_state,
+                &dependency
             )
         ) {
             Ok(cached_warnings) => {
@@ -1710,7 +1838,7 @@ pub fn process_file_with_index(
                     inline_config_warning,
                     lossy: false,
                     prepared_fix: None,
-                    prepared_remaining_warnings: None,
+                    prepared_analysis: None,
                     format_stable: false,
                     format_probe_changed: false,
                 };
@@ -1758,23 +1886,33 @@ pub fn process_file_with_index(
     } else {
         run
     };
-    let rumdl_lib::document_run::DocumentFormatResult {
+    let (result, fixed_index) = rumdl_lib::time_section!("file: lint and index", {
+        if prepare_fixes && !lossy && ignored_rules_for_file.is_empty() && !is_rust_source(Path::new(file_path)) {
+            run.analyze_and_fix_with_index(100)
+        } else {
+            let (warnings, file_index) = run.analyze_raw();
+            (
+                DocumentFormatResult {
+                    warnings,
+                    file_index,
+                    fixes: None,
+                    remaining_warnings: None,
+                },
+                None,
+            )
+        }
+    });
+    let DocumentFormatResult {
         warnings: warnings_result,
         file_index,
         fixes: prepared_fix,
-        remaining_warnings: prepared_remaining_warnings,
-    } = rumdl_lib::time_section!("file: lint and index", {
-        if prepare_fixes && !lossy && ignored_rules_for_file.is_empty() && !is_rust_source(Path::new(file_path)) {
-            run.analyze_and_fix(100)
-        } else {
-            let (warnings, file_index) = run.analyze_raw();
-            rumdl_lib::document_run::DocumentFormatResult {
-                warnings,
-                file_index,
-                fixes: None,
-                remaining_warnings: None,
-            }
-        }
+        remaining_warnings,
+    } = result;
+    let prepared_analysis = remaining_warnings.zip(fixed_index).map(|(warnings, file_index)| {
+        Box::new(DocumentAnalysis {
+            warnings: warnings.unwrap_or_default(),
+            file_index,
+        })
     });
 
     // Combine all warnings
@@ -1847,16 +1985,16 @@ pub fn process_file_with_index(
         && !tool_failed
     {
         rumdl_lib::time_section!("cache: store total", {
-            let dependency_fingerprint = md057_rule.map(|rule| {
-                rule.cache_dependency_fingerprint(
-                    Path::new(file_path),
-                    config.get_flavor_for_file(Path::new(file_path)),
-                    &file_index,
-                )
-            });
+            let flavor = config.get_flavor_for_file(Path::new(file_path));
+            let dependency_fingerprint =
+                match combined_cache_dependency(&dependency_rules, Path::new(file_path), flavor, Some(&file_index)) {
+                    CacheDependency::Fingerprint(fingerprint) => Some(fingerprint),
+                    CacheDependency::NotRequired | CacheDependency::Unavailable => None,
+                };
             cache_arc.set_report_for_path(
                 file_path,
                 &file_hash,
+                flavor,
                 &config_hash,
                 &rules_hash,
                 all_warnings.clone(),
@@ -1877,7 +2015,7 @@ pub fn process_file_with_index(
         inline_config_warning,
         lossy,
         prepared_fix,
-        prepared_remaining_warnings: prepared_remaining_warnings.map(Result::unwrap_or_default),
+        prepared_analysis,
         format_stable: false,
         format_probe_changed: false,
     }
@@ -2267,7 +2405,7 @@ fn process_rust_file_doc_comments(
         inline_config_warning: false,
         lossy: false,
         prepared_fix: None,
-        prepared_remaining_warnings: None,
+        prepared_analysis: None,
         format_stable: false,
         format_probe_changed: false,
     }
@@ -2316,6 +2454,7 @@ mod format_check_probe_tests {
             None,
             true,
             check_only,
+            None,
         )
     }
 
@@ -2622,5 +2761,148 @@ mod tests {
             result,
             "test.md: No format tools configured for language 'ruby' at line 5"
         );
+    }
+
+    /// A rule that gives a fixed dependency answer to the lint cache.
+    #[derive(Clone)]
+    struct FixedDependency {
+        name: &'static str,
+        dependency: CacheDependency,
+    }
+
+    impl Rule for FixedDependency {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "gives a fixed dependency answer"
+        }
+
+        fn check(&self, _ctx: &rumdl_lib::lint_context::LintContext) -> rumdl_lib::rule::LintResult {
+            Ok(Vec::new())
+        }
+
+        fn fix(&self, ctx: &rumdl_lib::lint_context::LintContext) -> Result<String, rumdl_lib::rule::LintError> {
+            Ok(ctx.content.to_string())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn cache_dependency_fingerprint(
+            &self,
+            _source_file: &Path,
+            _flavor: rumdl_config::MarkdownFlavor,
+            _file_index: Option<&rumdl_lib::workspace_index::FileIndex>,
+        ) -> CacheDependency {
+            self.dependency.clone()
+        }
+    }
+
+    fn fingerprint(value: &str) -> CacheDependency {
+        CacheDependency::Fingerprint(value.to_string())
+    }
+
+    #[test]
+    fn one_dependency_fingerprint_passes_through_unchanged() {
+        let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
+        let observed = FixedDependency {
+            name: "MD901",
+            dependency: fingerprint("a"),
+        };
+        let rules: [&dyn Rule; 2] = [&md001, &observed];
+
+        assert_eq!(
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            fingerprint("a"),
+            "a cache entry from one rule must keep the value that the rule gives"
+        );
+    }
+
+    #[test]
+    fn rules_without_file_dependencies_need_no_dependency_fingerprint() {
+        let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
+        let quiet = FixedDependency {
+            name: "MD901",
+            dependency: CacheDependency::NotRequired,
+        };
+        let rules: [&dyn Rule; 2] = [&md001, &quiet];
+
+        assert_eq!(
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            CacheDependency::NotRequired
+        );
+    }
+
+    #[test]
+    fn one_unavailable_dependency_makes_the_whole_dependency_state_unavailable() {
+        let observed = FixedDependency {
+            name: "MD901",
+            dependency: fingerprint("a"),
+        };
+        let unobserved = FixedDependency {
+            name: "MD902",
+            dependency: CacheDependency::Unavailable,
+        };
+        let rules: [&dyn Rule; 2] = [&observed, &unobserved];
+
+        assert_eq!(
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            CacheDependency::Unavailable
+        );
+    }
+
+    #[test]
+    fn two_dependency_fingerprints_combine_into_one_that_follows_each_of_them() {
+        let combine = |first: &str, second: &str| {
+            let first = FixedDependency {
+                name: "MD901",
+                dependency: fingerprint(first),
+            };
+            let second = FixedDependency {
+                name: "MD902",
+                dependency: fingerprint(second),
+            };
+            let rules: [&dyn Rule; 2] = [&first, &second];
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None,
+            )
+        };
+
+        let combined = combine("a", "b");
+        assert!(matches!(combined, CacheDependency::Fingerprint(_)), "{combined:?}");
+        assert_ne!(combined, fingerprint("a"));
+        assert_ne!(combined, fingerprint("b"));
+        assert_ne!(
+            combined,
+            combine("a", "c"),
+            "a change in the second rule must change the result"
+        );
+        assert_ne!(
+            combined,
+            combine("c", "b"),
+            "a change in the first rule must change the result"
+        );
+        assert_ne!(combine("ab", ""), combine("a", "b"), "the parts must stay separate");
     }
 }

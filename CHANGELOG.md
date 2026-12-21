@@ -7,6 +7,205 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/rvben/rumdl/compare/v0.4.2...v0.4.3) - 2026-12-20
+
+### Added
+
+- **MD051**: add Forgejo heading anchors (#1114) ([3971150](https://github.com/rvben/rumdl/commit/39711502e33cc457916482f8b2dcf062ea955cea))
+- **MD102**: add the opt-in link-boundaries rule (#1080) ([8612d86](https://github.com/rvben/rumdl/commit/8612d86b6f90b7d379e2f473c89dcf4aaf0e58ad))
+- **MD088**: normalize reversed prime marks ([5dc9e89](https://github.com/rvben/rumdl/commit/5dc9e890a43a119e557db46c6bb7cc8049b0f5db))
+- **init**: open generated config files with a schema directive ([34d331f](https://github.com/rvben/rumdl/commit/34d331f1585f788071c6ccda77297ec0fc692cf7))
+- **MD101**: align closing code fence indentation with the opening fence ([8440c62](https://github.com/rvben/rumdl/commit/8440c6238e83b4e7a6c1394c2bce2af7e2e7fbeb))
+- **MD057**: add ignore-patterns to skip link destinations by regex ([c0ab029](https://github.com/rvben/rumdl/commit/c0ab02937f1f9be7e4835b5bdb06386f4d2107be))
+
+### Fixed
+
+- **npm**: install the x64 binary for emulation on Windows 11 on Arm ([9ea1423](https://github.com/rvben/rumdl/commit/9ea14234bcdb92f9f099da47dbb124d2a188e8b3))
+- **mdx**: preserve custom heading IDs during formatting and editor selection ([3f97fc0](https://github.com/rvben/rumdl/commit/3f97fc018d8a905150d263562e3b4870058b9375))
+- **MD051**: recognize escaped and pipe-delimited custom heading IDs in MDX (#1119) ([0103c76](https://github.com/rvben/rumdl/commit/0103c76a8dd638704718920daf7ecb788b5074fa))
+- **MD101**: check standalone MyST directives and preserve literal examples ([a158844](https://github.com/rvben/rumdl/commit/a158844091ed17c2ce45dddc6d296288cd5a914d))
+- **MD051**: match Forgejo heading sources and unique IDs ([d100251](https://github.com/rvben/rumdl/commit/d10025178cc69d94e40230cf60622201f05e87fe))
+- **output**: escape Azure Pipelines logging command values (#1115) ([4c54459](https://github.com/rvben/rumdl/commit/4c54459ea4f0ce7249d0798cdf0263eb14fcccb1))
+- **cache**: resolve the default cache directory from the working directory with an explicit config (#1099) ([d5fba03](https://github.com/rvben/rumdl/commit/d5fba038df50d275a3043ecc486b8832745c2283))
+- **ci**: stop flagging complete dependency reports as failed ([236768a](https://github.com/rvben/rumdl/commit/236768a2e03d65f4bf20df36522a85dab2460268))
+- **MD034**: read template regions as their expansion when finding bare URLs ([600043d](https://github.com/rvben/rumdl/commit/600043da09ea37cae0a8d0b67aa5f6719e4cd846))
+- **MD013**: keep the first line of a task item within the limit ([85985ff](https://github.com/rvben/rumdl/commit/85985ff68809378a3755df683a8c47cc9153b27e))
+- **MD085**: leave paragraphs that open at code indentation alone (#1098) ([592e6ef](https://github.com/rvben/rumdl/commit/592e6efe8238e4b4d9a4db943592d45a9e9d5957))
+- **utils**: compare trimmed length in parse_single_char (#1097) ([c833e0f](https://github.com/rvben/rumdl/commit/c833e0fd4e45ceb661421eedf141c2e3b5f93f1f))
+- **output/sarif**: keep relative paths with a colon relative (#1094) ([a5e0852](https://github.com/rvben/rumdl/commit/a5e08529d65be8d51905724adafc9a8f83527fe1))
+- **lsp**: strip link titles after any whitespace (#1090) ([b3ef7ff](https://github.com/rvben/rumdl/commit/b3ef7ff827d3d9366c9bfcdfac3ca9d2027b40d4))
+- **utils**: handle a tab after the final blockquote marker (#1085) ([97282da](https://github.com/rvben/rumdl/commit/97282da0d11f0a1c2a9cbc8725175f96070f88e4))
+- **MD005**: expand tabs to 4-column stops for list indentation (#1101) ([c61ad70](https://github.com/rvben/rumdl/commit/c61ad70eb27e0f4184b07268eeddb861946bccde))
+- **MD023**: leave a heading indented with its JSX component ([2177d94](https://github.com/rvben/rumdl/commit/2177d94005d62b629781918d10d8b63c18e39154))
+- **MD035**: keep a divider's indentation inside a JSX component ([e013384](https://github.com/rvben/rumdl/commit/e01338441654dba1cbba3218f2eb6615fd0d0d57))
+- **lint_context**: read an indented thematic break inside a JSX component ([a5c9cec](https://github.com/rvben/rumdl/commit/a5c9cec4182773b17e6faa4f63b6299c9559c07b))
+- **MD007**: measure a list inside a JSX component from its own column ([bd54379](https://github.com/rvben/rumdl/commit/bd543790cbdafe592930797d046b98ab1a8070f4))
+- **MD004**: pick sublist markers by list depth, not indent width ([fbc6705](https://github.com/rvben/rumdl/commit/fbc67055a49b3f8e6e5ecb72dde00f59f783f80a))
+- **MD013**: read an all-caps word as an acronym, not a default abbreviation ([c7f7c0b](https://github.com/rvben/rumdl/commit/c7f7c0b7a583a96a112710b5ddd7f07eb2034d2c))
+- **MD013**: keep a callout marker line apart from its body in any case ([090b36e](https://github.com/rvben/rumdl/commit/090b36e7affe2036d63c84fe3288b3c760588be3))
+- **MD033**: offer a fix only where the Markdown renders the same ([8b99c0e](https://github.com/rvben/rumdl/commit/8b99c0e0cd5773ef4b2bcefeaa738d915bfe776c))
+- **MD013**: resume semantic breaks after wrapping and preserve Markdown structure ([19087f5](https://github.com/rvben/rumdl/commit/19087f59806850d26e0392e321a6695434fbad6a))
+- **exclude**: match only directories when a pattern ends in a slash ([a293fc5](https://github.com/rvben/rumdl/commit/a293fc50db0709671a813ebe11cacd2667a2a66f))
+- **MD033**: convert tags touching a wrapper and keep words apart ([64b7b28](https://github.com/rvben/rumdl/commit/64b7b28ffa6db5bdd7d1ff3785f0b0a8a12d396b))
+- **obsidian**: preserve commented examples and isolate hidden references ([bac38d2](https://github.com/rvben/rumdl/commit/bac38d28004c413bde2f15ffd7435d5ec00a8347))
+- **MD014**: preserve literal shell examples and edit each block once ([f2458f7](https://github.com/rvben/rumdl/commit/f2458f746187dd718ff41ac45658724386da195e))
+- **mkdocs**: preserve literal markup when rewriting links and images ([db937b1](https://github.com/rvben/rumdl/commit/db937b18d78cd1620dc8046773ce74a459ce4833))
+- **obsidian**: preserve hidden Markdown and ignore hidden directives ([f73a876](https://github.com/rvben/rumdl/commit/f73a876be7f02644fe10f7a8ede6d06393395a1e))
+- **obsidian**: keep hidden fences out of code formatting ([e23113a](https://github.com/rvben/rumdl/commit/e23113aed387519ddec3e167e6ccb1cc8892ed6f))
+- **parser**: isolate front matter fences from Markdown body code ([79f14c4](https://github.com/rvben/rumdl/commit/79f14c4dbebb9e1d6f560be7c4e007898027483e))
+- **lsp**: keep ignore comments out of code examples ([916e15a](https://github.com/rvben/rumdl/commit/916e15a93c44bc17cdd28db8e92c650b6f4eb0c5))
+- **MD013**: keep manual reflow out of code blocks and headings ([27346f2](https://github.com/rvben/rumdl/commit/27346f25a044d8b3b100d20a139284e3bf5789db))
+- **MD013**: reflow quoted paragraphs after hard breaks ([155382d](https://github.com/rvben/rumdl/commit/155382d27a9ffab11f2b8d34729ce37d5b01b69b))
+- **lsp**: offer one MD013 reflow action per paragraph ([0316270](https://github.com/rvben/rumdl/commit/03162707624a044b147fbacdb56c6ddbd3ffc6e2))
+- **lsp**: preserve mixed line endings and index quick fix positions ([f356748](https://github.com/rvben/rumdl/commit/f356748982788e03ddbf5816e564cd62cbd58a0b))
+- **MD013**: preserve paragraph boundaries and batch editor reflow ([f508846](https://github.com/rvben/rumdl/commit/f5088462759b272822ea251a14ad135f0ce00624))
+- **config**: accept documented aliases in per-file-flavor (#1095) ([3da86a4](https://github.com/rvben/rumdl/commit/3da86a457f6b09570e9678607957e3dee043b145))
+- **MD054**: preserve inline code when math changes link boundaries ([59288b2](https://github.com/rvben/rumdl/commit/59288b20322a895cb6168da4cd7e48dba271e4e6))
+- **MD054**: keep generated definitions from resolving literal references ([be63bba](https://github.com/rvben/rumdl/commit/be63bba4bb6cb8fa1ecaa9fed9e9a4414764f3b7))
+- **output/junit**: keep warnings from duplicate paths in the batch report ([4fc1ed3](https://github.com/rvben/rumdl/commit/4fc1ed3fac1623c7f99968374db538fcb4ce7abc))
+- **junit**: escape rule names in failure types (#1092) ([b825cee](https://github.com/rvben/rumdl/commit/b825cee6910288e14f93a41788d02bbc8c912b0e))
+- **lsp**: handle non-ASCII rule names in diagnostics (#1093) ([481873c](https://github.com/rvben/rumdl/commit/481873c93ab59f9ab66ed184954008b106009ccb))
+- **MD057**: compact only verified Markdown destinations ([c8e7f54](https://github.com/rvben/rumdl/commit/c8e7f54450054634ca3b87b9231990314372a7e9))
+- **parser**: preserve image descriptions containing literal brackets ([dda98d3](https://github.com/rvben/rumdl/commit/dda98d335d6e61dca00cd12c808866a3aa6f619d))
+- **cli**: use the same fixable rules for diagnostics, formatting and caching ([5d56a77](https://github.com/rvben/rumdl/commit/5d56a7717db554aede47a6218b98030a0caa4867))
+- **config**: honor the all keyword in fixable and unfixable ([8a95e80](https://github.com/rvben/rumdl/commit/8a95e809126c6355884114583c641a4ecb886a1c))
+- **config**: apply only CLI overrides that were actually set ([8080503](https://github.com/rvben/rumdl/commit/8080503f1bf192e1ea98cd59c1ec06478c5fa13c))
+- **MD063**: preserve CRLF line endings when fixing headings (#1089) ([d0dd439](https://github.com/rvben/rumdl/commit/d0dd439c02be35875d17271a237e718f61d99cf4))
+- **lint**: detect indented blockquotes in the category prefilter (#1086) ([fc6aafa](https://github.com/rvben/rumdl/commit/fc6aafa1bdefa131e4707a2d191d26c538e9f3bc))
+- **MD072**: respect inline disable comments when sorting keys (#1083) ([2860d97](https://github.com/rvben/rumdl/commit/2860d975c8fa485c7fad93e9d2a300f86039a7d9))
+- **MD099**: respect inline disable comments when replacing entities (#1082) ([b318e92](https://github.com/rvben/rumdl/commit/b318e92769553252ac767a889310ff385ea9653b))
+- **MD012**: preserve code in an unclosed fence after blank lines (#1084) ([1f6b15d](https://github.com/rvben/rumdl/commit/1f6b15d987731df78edd2489966baa73aa20ed93))
+- **MD039**: preserve link targets and quote markers when trimming labels ([0464cf4](https://github.com/rvben/rumdl/commit/0464cf4e66cea88b51b0e5c532e7e977ff3ac65a))
+- **MD062**: limit whitespace edits to link and image destinations ([7a64e39](https://github.com/rvben/rumdl/commit/7a64e39507d37b0d09cd7261b0f73a1822a5d1af))
+- **MD089**: keep CJK spacing edits outside inline code ([215df8a](https://github.com/rvben/rumdl/commit/215df8a898689c36691fc40f99a22434315231a7))
+- **MD088**: preserve inline code across math delimiters ([0862495](https://github.com/rvben/rumdl/commit/0862495a11b6b1f996da24c21af8606bd4f30632))
+- **MD039**: protect literal code and backslashes when trimming labels ([e372fca](https://github.com/rvben/rumdl/commit/e372fca8f7178b9f6e979e905e505edb8d3ae385))
+- **MD064**: preserve inline code across math delimiters and report character columns ([043c088](https://github.com/rvben/rumdl/commit/043c0888c6e9520ad04b24a87bbaf06a7ea6282d))
+- **cli**: check cross-file links against successfully written edits ([e11e708](https://github.com/rvben/rumdl/commit/e11e70852c60b078b6a569e5ba761d8aac14bd24))
+- **fmt**: protect file permissions during atomic replacement ([3d8019d](https://github.com/rvben/rumdl/commit/3d8019dcecfd1ce9587254e758b09edbcb83b6a2))
+- **MD054**: reuse no Pandoc definition a later one of its label shadows ([3475dbe](https://github.com/rvben/rumdl/commit/3475dbed5b1f712df2bcac7d14e724468aeb64c0))
+- **MD054**: write no reference a neighbouring bracket joins ([f3f7ea0](https://github.com/rvben/rumdl/commit/f3f7ea00de48d3f393b037120f87de560b692fe3))
+- **mkdocs**: end an HTML element at an end tag with text after its name ([4983322](https://github.com/rvben/rumdl/commit/498332247c5643d27016cefb7be8647c6c9b72cc))
+- **MD054**: reuse no definition Pandoc gives attributes ([638890b](https://github.com/rvben/rumdl/commit/638890ba6e35c3539e14dc89731a3fe730b2d136))
+- **MD054**: write no MkDocs definition with a label Python-Markdown misses ([f1830ee](https://github.com/rvben/rumdl/commit/f1830ee2b8bae2681b53af69371cf278538ab1a8))
+- **lint_context**: read no reference definitions in front matter ([88a1b4b](https://github.com/rvben/rumdl/commit/88a1b4bd23d139c8f11cd15a976d3c3c7100c61a))
+- **MD054**: leave links alone whose destination the flavor reads differently ([08ef1cc](https://github.com/rvben/rumdl/commit/08ef1cc31278a900c353869d772e636a9d38336b))
+- **MD054**: write no backslash escape that Python-Markdown or kramdown keeps ([27f770f](https://github.com/rvben/rumdl/commit/27f770fb4ed7fde773ca3f79a48f331c76dbbfc9))
+- **MD054**: write autolinks only for schemes the flavor links ([1b9e02b](https://github.com/rvben/rumdl/commit/1b9e02bbdcf8b9d908dfa045a8606490d62e3222))
+- **MD054**: reuse no definition a setext underline turns into a heading ([da960a5](https://github.com/rvben/rumdl/commit/da960a5ed197e9ab6912ae4bbab98c669ff2f4cf))
+- **MD054**: reuse no definition kramdown reads as HTML or paragraph text ([dc8509a](https://github.com/rvben/rumdl/commit/dc8509a0d3ffee4202bdc579ecdf3310ca09fdf0))
+- **MD088**: leave quotes inside template code unfixed ([149c2cd](https://github.com/rvben/rumdl/commit/149c2cd99f01d90400c3ef435d743f3f7b5c8b30))
+- **MD088**: leave quotes inside attribute lists unfixed ([f51b830](https://github.com/rvben/rumdl/commit/f51b830e886ab8fcce8c857f804f4c68de3794a7))
+- **MD053**: do not count the text of an inline link as a usage ([e572401](https://github.com/rvben/rumdl/commit/e57240156aa9fb27160fab2708baa6921616cc4a))
+- **MD054**: compare decoded destinations when reusing a definition ([2101894](https://github.com/rvben/rumdl/commit/2101894c78538df6c969303533c80c5ce299d890))
+- **lint_context**: read link reference definitions as the parser does ([e37f738](https://github.com/rvben/rumdl/commit/e37f738af0b3885246e89ad6b31e78e2910a0d57))
+- **MD088**: leave quotes inside HTML and JavaScript unfixed ([1356812](https://github.com/rvben/rumdl/commit/13568122a1f82e91af5ff5ce387ad2ca1728ae79))
+- **config**: preserve inherited TOC indentation in exported defaults ([1da4f6b](https://github.com/rvben/rumdl/commit/1da4f6b97acebdf5c0ed4768fd58fd9cb0d15eb4))
+- **MD074**: report directory nav entries as not found ([6eca21d](https://github.com/rvben/rumdl/commit/6eca21d1e790577f39f74fc00cbcd37325c3dc66))
+- **lint_context**: match reference labels the way CommonMark does ([ef45de4](https://github.com/rvben/rumdl/commit/ef45de49d7aa08aea604d9bcba66e5860236584f))
+- **MD022**: keep the fix in sync with the front-matter exemption (#1079) ([5d4f99e](https://github.com/rvben/rumdl/commit/5d4f99e1ff6a3ae37ac9ea27cbbbda3ba1423d3d))
+- **MD091**: normalize reference labels before resolving (#1077) ([d04e9ed](https://github.com/rvben/rumdl/commit/d04e9edc052203937d9a8f6b5be7c9c88c8cffc0))
+- **MD071**: preserve CRLF line endings when fixing (#1076) ([ddbee9a](https://github.com/rvben/rumdl/commit/ddbee9a54df869678e86b0cb148a87664e9ace60))
+
+### Performance
+
+- **discovery**: share enclosing repository scans across documents ([e87c5f2](https://github.com/rvben/rumdl/commit/e87c5f26e99b4998791b380ce7292a0fd88c5a3a))
+- **lint**: bound encoding reports and index heading and math checks ([67942d6](https://github.com/rvben/rumdl/commit/67942d67935d6ca2ab80619e3006ba393167cac0))
+- **lsp**: batch quick fixes and skip unrequested code actions ([9442a39](https://github.com/rvben/rumdl/commit/9442a3923ebb6c9a38e562767cbdbff2556198a0))
+- **MD061**: avoid rescanning code spans and Unicode line prefixes ([985aa53](https://github.com/rvben/rumdl/commit/985aa53335ab0e8a08a3c6526b4fce3c0ecbf40f))
+- **lint_context**: scan primary code spans once across containers ([25a0d50](https://github.com/rvben/rumdl/commit/25a0d5068b9cf037342fe0fe8c67b7415b0e373f))
+- **myst**: scan HTML blocks once when detecting targets ([b2f6caa](https://github.com/rvben/rumdl/commit/b2f6caaacf443e183b76fc8359692a384855fc94))
+
+## [0.4.2](https://github.com/rvben/rumdl/compare/v0.4.1...v0.4.2) - 2026-12-11
+
+### Added
+
+- **lsp**: report where a document's configuration comes from ([0f0a43d](https://github.com/rvben/rumdl/commit/0f0a43dba47778a507b4628b235b86be60b9b981))
+
+### Fixed
+
+- **MD057**: recognize backtick-wrapped ExDoc link destinations ([5d71454](https://github.com/rvben/rumdl/commit/5d71454c9a3881876ba4d05f7c9e3645154b2083))
+- **lint_context**: end a multi-line `<pre>` or `<script>` block at its end tag ([35ce593](https://github.com/rvben/rumdl/commit/35ce593b6e99d06b7aa09814b1e5e3722dad0934))
+- **MD013**: indent to the content column a tab after the marker reaches ([5df0bd1](https://github.com/rvben/rumdl/commit/5df0bd1dbb14aa9882ea04b1be5bd061d6f2a6da))
+- **MD013**: keep text after a block in a task item a paragraph ([5ac7119](https://github.com/rvben/rumdl/commit/5ac7119355f4819863171cdde75278c44ab0b963))
+- **MD013**: keep a thematic break out of the reflowed paragraph ([4e08c10](https://github.com/rvben/rumdl/commit/4e08c1007c40208a2a93805ba9139bf5d5f9d9bb))
+- **MD004**: keep a list marker whose rewrite would make a thematic break ([7d6fe86](https://github.com/rvben/rumdl/commit/7d6fe861c1c75cfc97275f098067ea815ea79fc9))
+- **MD013**: show how to enable wrapping when it clears a warning ([e6585eb](https://github.com/rvben/rumdl/commit/e6585eb838f541411d78e3ff93aaef5d01832ffa))
+- **MD060**: respect MD013 disable and enable precedence ([7261369](https://github.com/rvben/rumdl/commit/7261369ee1a1471196435226977f4f81a3aa96ad))
+- **MD013**: accept inline reflow-mode aliases ([1e3d7eb](https://github.com/rvben/rumdl/commit/1e3d7ebb8562f5f1f22f6d6811ffa12b3774a008))
+- **MD035**: check dash rules that follow code blocks, headings and lists (#1072) ([a41bb55](https://github.com/rvben/rumdl/commit/a41bb551909fd98017fb9c90a30c06a93b905404))
+- **anchors**: decode character references and escapes in GitHub anchors (#1068) ([d6d2bf0](https://github.com/rvben/rumdl/commit/d6d2bf0a7f738be9c2163db20b390d18241a01b8))
+- **mkdocs**: keep an admonition below an indented comment in its list item ([459f63d](https://github.com/rvben/rumdl/commit/459f63d3f6158db92771fe55cc6993ffab86a3c0))
+- **MD074**: guard one-character quoted YAML values (#1067) ([cc74ac3](https://github.com/rvben/rumdl/commit/cc74ac3449a939b9e802669d6bc205b542a9a4de))
+- **anchors**: truncate oversized headings at a UTF-8 char boundary (#1062) ([af8f621](https://github.com/rvben/rumdl/commit/af8f62180f7ee1bfa0a21b6e309bf92df405337a))
+- **lsp**: drop cached per-file configs on every reload, even mid-resolve ([e12b0d8](https://github.com/rvben/rumdl/commit/e12b0d84472daebc6bd92bf1ff8cfcc90993d481))
+- **lsp**: reload a config named with --config or configPath when it changes ([7a672ad](https://github.com/rvben/rumdl/commit/7a672adf7d56d227b1cc13c72bbb9d96468a5ee9))
+- **lsp**: apply edits to every markdownlint config name discovery reads ([d563738](https://github.com/rvben/rumdl/commit/d563738b403071a0865e09a37d688eec9ba974c2))
+- **lint_context**: read MDX lists and breaks indented under a paragraph ([a0d8bb5](https://github.com/rvben/rumdl/commit/a0d8bb55ab88e3205e41a911bbedb49d325a1fc0))
+
+## [0.4.1](https://github.com/rvben/rumdl/compare/v0.4.0...v0.4.1) - 2026-12-08
+
+### Added
+
+- **MD052**: name a definition that continues a paragraph ([244ae56](https://github.com/rvben/rumdl/commit/244ae56f53dbb98774571a22aa6798c252873705))
+
+### Fixed
+
+- **MD053**: check definitions inside blockquotes and nested list items ([7179df9](https://github.com/rvben/rumdl/commit/7179df9f615ead8bd241be57d842a390290e3e00))
+- **MD053**: report unused wrapped link reference definitions (#1060) ([5311abc](https://github.com/rvben/rumdl/commit/5311abc04562725fa87c705a9ef606d7f03b37ef))
+
+## [0.4.0](https://github.com/rvben/rumdl/compare/v0.3.11...v0.4.0) - 2026-12-08
+
+### Breaking Changes
+
+- Rust callers that construct `MD060Config` with every field must add `empty_cell: rumdl_lib::rules::EmptyCell::Single` or end the literal with `..Default::default()` ([316d600](https://github.com/rvben/rumdl/commit/316d6000845e7c83363837a8058c4c1e602db3f1))
+
+### Added
+
+- For Mintlify projects, set `empty-cell = "padded"` under `[MD060]` with `style = "compact"` and the default padding width of 1 to write empty cells as `|  |`. The default `single` setting writes `| |`, matching mdformat.
+- **config**: detect the mkdocs flavor from mkdocs.yml and zensical.toml ([9cc6fd5](https://github.com/rvben/rumdl/commit/9cc6fd5138851739bf835f82c72a3a8099c0ca66))
+- Enable MD099 to prefer literal Unicode characters over safe HTML character references. Enable MD100 to flag likely unnecessary punctuation escapes in prose ([0344cc0](https://github.com/rvben/rumdl/commit/0344cc0f42ffe0db438054c84fa4c9375af275b9))
+- Enable MD098 to flag disable comments that omit rule selectors ([9d52da1](https://github.com/rvben/rumdl/commit/9d52da1b160a95e094afed3d2be637ea4d5b863e))
+
+### Fixed
+
+- Require serde_json 1.0.157 or later to address JSON validation and stack overflow advisories ([2da04ed](https://github.com/rvben/rumdl/commit/2da04edc90715d4efb28500b578003c73dc51ddd)).
+- **lists**: use parser ownership to format nested and MDX lists ([99fa479](https://github.com/rvben/rumdl/commit/99fa479f2dd91aa1ed5c563066082df4a0bedc18))
+- **tables**: preserve row prefixes during table repairs ([f18c4d0](https://github.com/rvben/rumdl/commit/f18c4d0cede093044624103baa494f949078ced6))
+- **MD060**: preserve table indentation inside JSX components ([d3a041d](https://github.com/rvben/rumdl/commit/d3a041d8c770ddd50fe433dc697761c5dfd9dd4b))
+- **MD013**: preserve sibling list items after fenced JSX examples ([225e93e](https://github.com/rvben/rumdl/commit/225e93e78d167be5d3eb196825d438fc25b956cc))
+- **myst**: keep targets attached to tables and fences ([6832628](https://github.com/rvben/rumdl/commit/6832628bc3c8ad821515a27fcfc69d3efdbd5e0a))
+- **MD044**: key the violation cache by flavor ([741f79d](https://github.com/rvben/rumdl/commit/741f79dcaa680be337fa3ae3189aa19bacee1ea2))
+- **MD052**: recognize reference definitions after Jinja control tags ([b6393f1](https://github.com/rvben/rumdl/commit/b6393f14a472ab334aef519f91d5f7ef8cca976b))
+- **lsp**: find the reflow action's inline MD013 settings by the document's flavor ([0c527f2](https://github.com/rvben/rumdl/commit/0c527f2ff77aa1f389d261b353199f73c383f3a6))
+- **lsp**: select files without the discovered config under editorOnly ([029c2e4](https://github.com/rvben/rumdl/commit/029c2e499064083c69bbffd1673e2c1bff256e5a))
+- **lsp**: offer fence languages by the MD040 settings diagnostics use ([b6ed0d0](https://github.com/rvben/rumdl/commit/b6ed0d0bcbdeee8c26aed832c06d88f9f99efb02))
+- **lsp**: read no config file under rumdl server --no-config ([b638f2b](https://github.com/rvben/rumdl/commit/b638f2b4232c8cd729252caf0b35666482f50f06))
+- **lsp**: ignore the discovered config under editorOnly without editor settings ([7d7725f](https://github.com/rvben/rumdl/commit/7d7725f9e6ff5a821f721f3a0f21b6f6b18daa0d))
+- **cache**: key cached reports by the file's flavor ([62889f2](https://github.com/rvben/rumdl/commit/62889f27ddeacbdff6969228b0dacf79ed522b06))
+- **MD007**: apply MkDocs list indentation to per-file-flavor files ([03c33b1](https://github.com/rvben/rumdl/commit/03c33b1c7666cdb174b9f2b730993fb3c029482a))
+
+## [0.3.11](https://github.com/rvben/rumdl/compare/v0.3.10...v0.3.11) - 2026-12-05
+
+### Added
+
+- **check-assets**: accept a single directory and an --exclude flag ([4f6dd60](https://github.com/rvben/rumdl/commit/4f6dd608bee6661c69702558d892a8dad879b8ca))
+- **MD097**: flag inline formatting in pipe table headers ([f2ac1e5](https://github.com/rvben/rumdl/commit/f2ac1e50bce9e8d073abf8ea58408e53c937ebaa))
+
+### Fixed
+
+- **config**: align MD044 defaults and clarify rule documentation ([f1c771e](https://github.com/rvben/rumdl/commit/f1c771e22d52c12972d459be736f7db57daf057e))
+- Preserve JSX blocks, code fences, and table-adjacent MDX comments during formatting ([9a352cd](https://github.com/rvben/rumdl/commit/9a352cd0e11bd2ee51ba01fa3342f2d21e4aa762))
+- **MD026**: check trailing heading punctuation before inline HTML comments ([9a352cd](https://github.com/rvben/rumdl/commit/9a352cd0e11bd2ee51ba01fa3342f2d21e4aa762))
+- **MD013**: recognize Japanese commas as semantic line-break points ([9a352cd](https://github.com/rvben/rumdl/commit/9a352cd0e11bd2ee51ba01fa3342f2d21e4aa762))
+- **mkdocs**: preserve admonition boundaries during autofix ([7b3d918](https://github.com/rvben/rumdl/commit/7b3d918b5a746ed1ac12003bcc39a2eb09601de9))
+- **mkdocs**: lint rendered bodies of compact admonitions ([e72e590](https://github.com/rvben/rumdl/commit/e72e5903bb4a21907ba2bd0e82599e6189b28ee2))
+- **MD013,MD064**: agree on sentence spacing after symbols ([4938d97](https://github.com/rvben/rumdl/commit/4938d97e3116d10a217f2f02eb279534785e072f))
+- **MD013,MD064**: use parsed delimiters for sentence spacing ([b07e59f](https://github.com/rvben/rumdl/commit/b07e59f49c4600c89fe7c418fb810f095f05c854))
+- **exdoc**: keep shared runtimes available during cleanup ([4ce7cac](https://github.com/rvben/rumdl/commit/4ce7cacb63d0961b03571ca6c84247cd6b9f37ad))
+- recognize sentences that end inside emphasis ([aad6b9b](https://github.com/rvben/rumdl/commit/aad6b9b2e8e0c5a244cbb1c6544df2ba72defddf))
+- **ci**: reuse the SchemaStore pull request across releases ([b545380](https://github.com/rvben/rumdl/commit/b5453805129ab3961209f14566114da0193a236c))
+
 ## [0.3.10](https://github.com/rvben/rumdl/compare/v0.3.9...v0.3.10) - 2026-11-29
 
 ### Fixed

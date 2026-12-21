@@ -2,7 +2,7 @@
 //! or inline events are retained. The primary parse and the fallback use the
 //! same options and ignore unresolved links in the same way.
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -84,6 +84,10 @@ impl BlockFacts {
     }
 
     pub(crate) fn overlaps_list_item(&self, source: Range<usize>) -> bool {
+        self.outer_item_overlapping(source).is_some()
+    }
+
+    pub(crate) fn outer_item_overlapping(&self, source: Range<usize>) -> Option<&Range<usize>> {
         let ranges = self.outer_item_ranges.get_or_init(|| {
             // Items are nested or disjoint. Keep the outermost ranges in source order.
             let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -95,14 +99,15 @@ impl BlockFacts {
             ranges
         });
         let index = ranges.partition_point(|item| item.start < source.end);
-        index > 0 && ranges[index - 1].end > source.start
+        index
+            .checked_sub(1)
+            .map(|i| &ranges[i])
+            .filter(|item| item.end > source.start)
     }
 
-    pub(crate) fn parse(content: &str) -> Self {
+    pub(crate) fn parse(body: super::MarkdownBody<'_>) -> Self {
         let mut facts = Self::default();
-        for (event, range) in
-            Parser::new_ext(content, crate::utils::parser_options::rumdl_parser_options_for(content)).into_offset_iter()
-        {
+        for (event, range) in body.events(crate::utils::parser_options::rumdl_parser_options_for(body.text())) {
             facts.push(&event, &range);
         }
         facts
