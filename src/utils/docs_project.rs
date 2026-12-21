@@ -861,7 +861,10 @@ impl<'a> YamlSource<'a> {
         let plain = Parser::new_from_str(text)
             .map_while(Result::ok)
             .filter_map(|(event, span)| match event {
-                Event::Scalar(_, ScalarStyle::Plain, _, _) => span.start.byte_offset(),
+                Event::Scalar {
+                    style: ScalarStyle::Plain { .. },
+                    ..
+                } => span.start.byte_offset(),
                 _ => None,
             })
             .collect();

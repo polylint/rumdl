@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **polylint-rumdl**: upgrade dependencies, including Oxc 0.163, serde-saphyr 3.1 and jsonschema 0.67
+
 ## [0.4.3](https://github.com/rvben/rumdl/compare/v0.4.2...v0.4.3) - 2026-12-20
 
 ### Added
