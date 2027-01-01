@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 OTHER = '[[package]]\nname = "other"\nversion = "1.2.3"\n\n'
-RUMDL = '[[package]]\nname = "rumdl"\nversion = "1.2.3"\n'
+RUMDL = '[[package]]\nname = "polylint-rumdl"\nversion = "1.2.3"\n'
 
 
 class ExampleVersionsTest(unittest.TestCase):

@@ -10,8 +10,8 @@ tap = "rvben/homebrew-rumdl"
 # The fuzz crate has a separate lockfile for its path dependency on rumdl.
 [[version_files]]
 glob = "fuzz/Cargo.lock"
-search = "name = \"rumdl\"\nversion = \"{prev}\""
-replace = "name = \"rumdl\"\nversion = \"{version}\""
+search = "name = \"polylint-rumdl\"\nversion = \"{prev}\""
+replace = "name = \"polylint-rumdl\"\nversion = \"{version}\""
 
 [[version_files]]
 glob = "README.md"
