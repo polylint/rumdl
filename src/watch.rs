@@ -5,15 +5,58 @@ use chrono::Local;
 use colored::*;
 use notify::event::ModifyKind;
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use rumdl_lib::code_block_tools::CodeBlockToolsConfig;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::config::MARKDOWNLINT_CONFIG_FILES;
 use rumdl_lib::utils::docs_project::{is_site_config_name, site_search_dirs, too_broad_to_watch};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Only the initial watch run can approve documents and their tool settings.
+/// Share one snapshot across files with the same configuration.
+#[derive(Default)]
+pub struct ToolApprovals(OnceLock<HashMap<PathBuf, Arc<CodeBlockToolsConfig>>>);
+
+impl ToolApprovals {
+    pub fn accepts(&self, groups: &[crate::resolution::ConfigGroup]) -> bool {
+        let initial = self.0.get();
+        let mut current = HashMap::new();
+        for group in groups {
+            let tools = &group.config.code_block_tools;
+            let phases = group.rule_sets.auxiliary;
+            if !tools.requests_external_tools(phases.lint, phases.format) {
+                continue;
+            }
+            let mut snapshot = None;
+            for file in &group.files {
+                let path = Path::new(file);
+                if rumdl_lib::doc_comment_lint::is_rust_source(path) {
+                    continue;
+                }
+                let Ok(document) = path.canonicalize() else {
+                    return false;
+                };
+                if let Some(approved) = initial {
+                    if !approved
+                        .get(&document)
+                        .is_some_and(|settings| tools.matches_approved_settings(settings))
+                    {
+                        return false;
+                    }
+                } else {
+                    let settings = snapshot.get_or_insert_with(|| Arc::new(tools.clone()));
+                    current.insert(document, Arc::clone(settings));
+                }
+            }
+        }
+        initial.is_some() || self.0.set(current).is_ok()
+    }
+}
 
 pub enum ChangeKind {
     Configuration,
@@ -342,6 +385,18 @@ pub fn clear_screen() {
     let _ = io::stdout().flush();
 }
 
+/// Prints what is wrong with the loaded config. Clearing the screen erases it, so
+/// every run prints it again after that.
+fn report_config_warnings(sourced: &rumdl_config::SourcedConfig<rumdl_config::ConfigValidated>, silent: bool) {
+    if silent {
+        return;
+    }
+    let validation = sourced.validation_warnings.iter().map(|warning| &warning.message);
+    for message in sourced.discovery_warnings.iter().chain(validation) {
+        eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+    }
+}
+
 /// Run the linter in watch mode, re-running on file changes
 pub fn run_watch_mode(
     args: &crate::CheckArgs,
@@ -364,13 +419,7 @@ pub fn run_watch_mode(
     crate::apply_cli_overrides(&mut sourced, args);
 
     // Validate configuration
-    let registry = rumdl_config::default_registry();
-    let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
-    if !validation_warnings.is_empty() && !args.silent {
-        for warn in &validation_warnings {
-            eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);
-        }
-    }
+    let validation_warnings = rumdl_config::validate_builtin_config(&sourced);
 
     // Extract project_root before converting to Config (for exclude pattern resolution)
     let mut project_root = sourced.project_root.clone();
@@ -444,9 +493,13 @@ pub fn run_watch_mode(
     println!("[{}] {}...", timestamp, "Starting linter in watch mode".green().bold());
     println!("{}", "Press Ctrl-C to exit".cyan());
     println!();
+    report_config_warnings(&validated, args.silent);
 
     let explicit_config = global_config_path.is_some();
+    let approvals = ToolApprovals::default();
+    let watch_tools = args.allow_external_tools.then_some(&approvals);
     let outcome = perform_check_run(&CheckRunContext {
+        watch_tools,
         args,
         config: &config,
         sourced: &validated,
@@ -462,6 +515,8 @@ pub fn run_watch_mode(
         // --deny-config-warnings decision does not apply here.
         external_config_warning: false,
     });
+    // An empty selection or an early error must not grant the next run permission.
+    approvals.0.get_or_init(HashMap::new);
     if !quiet {
         println!("\n{}", "Watching for file changes...".cyan());
     }
@@ -533,12 +588,7 @@ pub fn run_watch_mode(
                             crate::apply_cli_overrides(&mut sourced, args);
 
                             // Re-validate configuration
-                            let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
-                            if !validation_warnings.is_empty() && !args.silent {
-                                for warn in &validation_warnings {
-                                    eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);
-                                }
-                            }
+                            let validation_warnings = rumdl_config::validate_builtin_config(&sourced);
 
                             // Update project_root from reloaded config
                             project_root = sourced.project_root.clone();
@@ -567,12 +617,14 @@ pub fn run_watch_mode(
                         clear_screen();
                         print!("{header}");
                         let _ = io::stdout().flush();
+                        report_config_warnings(&validated, args.silent);
 
                         // Re-run the check
                         let grouping_root = project_root
                             .clone()
                             .or_else(|| crate::resolution::enclosing_repository_root(None));
                         let outcome = perform_check_run(&CheckRunContext {
+                            watch_tools,
                             args,
                             config: &config,
                             sourced: &validated,

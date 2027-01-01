@@ -40,6 +40,7 @@ pub struct MD080Config {
     /// (any heading can be a fragment target). Set to `[1, 2]` to check only
     /// the MDXG virtual-page identifiers derived from H1/H2 titles.
     #[serde(default = "default_levels")]
+    #[schemars(inner(range(min = 1, max = 6)))]
     pub levels: Vec<u8>,
 }
 
@@ -117,7 +118,7 @@ impl MD080HeadingAnchorCollision {
         let anchor = heading
             .custom_id
             .clone()
-            .unwrap_or_else(|| anchor_style.heading_fragment(parsed, ctx.content));
+            .unwrap_or_else(|| anchor_style.heading_fragment(parsed, ctx));
         if anchor.is_empty() {
             return;
         }

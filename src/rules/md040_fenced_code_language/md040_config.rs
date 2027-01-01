@@ -90,6 +90,13 @@ impl MD040Config {
     /// the user is told is invalid is never one that gets suggested or written.
     pub fn preferred_alias_problem(&self, language: &str, alias: &str) -> Option<String> {
         if let Some(canonical) = resolve_canonical(language) {
+            // Labels are looked up by canonical name, so an alias-shaped key
+            // could never be honored even when its value is a valid alias.
+            if !canonical.eq_ignore_ascii_case(language) {
+                return Some(format!(
+                    "'{language}' is an alias of '{canonical}'; use the canonical language name as the preferred-aliases key."
+                ));
+            }
             if is_valid_alias(canonical, alias) {
                 return None;
             }
@@ -121,16 +128,70 @@ impl MD040Config {
         ))
     }
 
+    /// Keep the option name separate so queries can identify the rejected
+    /// setting without repeating values from an inherited config file.
+    pub(super) fn language_errors(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        let custom = self.custom_languages.iter().filter_map(|declared| {
+            // A fence label is the first whitespace-separated word of the info string.
+            let message = if declared.trim().is_empty() {
+                "Empty entry in custom-languages.".to_string()
+            } else if declared.chars().any(char::is_whitespace) {
+                format!("Custom language '{declared}' contains whitespace, so no fence label can match it.")
+            } else {
+                return None;
+            };
+            Some(("custom-languages", message))
+        });
+        // TOML keys are case-sensitive, but preferred labels are looked up
+        // case-insensitively. Report a conflict once per folded language.
+        let mut seen = HashMap::new();
+        let conflicts = self.preferred_aliases.iter().filter_map(move |(language, alias)| {
+            let folded = language.to_ascii_lowercase();
+            let first = seen.entry(folded.clone()).or_insert(Some(alias));
+            if first.is_some_and(|previous| previous != alias) {
+                *first = None;
+                return Some((
+                    "preferred-aliases",
+                    format!("Found conflicting preferred aliases for '{folded}'."),
+                ));
+            }
+            None
+        });
+        let aliases = self.preferred_aliases.iter().filter_map(|(language, alias)| {
+            self.preferred_alias_problem(language, alias)
+                .map(|message| ("preferred-aliases", message))
+        });
+        custom.chain(aliases).chain(conflicts)
+    }
+
     /// The label `preferred-aliases` sets for `language`, when it sets a usable one.
     pub fn preferred_label(&self, language: &str) -> Option<&str> {
-        self.preferred_aliases
+        let mut matches = self
+            .preferred_aliases
             .iter()
-            .find(|(configured, _)| configured.eq_ignore_ascii_case(language))
-            .map(|(_, alias)| alias.as_str())
-            .filter(|alias| self.preferred_alias_problem(language, alias).is_none())
+            .filter(|(configured, _)| configured.eq_ignore_ascii_case(language))
+            .map(|(_, alias)| alias.as_str());
+        let first = matches.next()?;
+        // Never let HashMap iteration order decide which spelling gets written.
+        if matches.any(|alias| alias != first) {
+            return None;
+        }
+        self.preferred_alias_problem(language, first).is_none().then_some(first)
     }
 }
 
 impl RuleConfig for MD040Config {
     const RULE_NAME: &'static str = "MD040";
+
+    fn for_query(config: &crate::config::Config, field: Option<&str>) -> Option<Self> {
+        let parsed = crate::rule_config_serde::try_load_rule_config::<Self>(config)?;
+        if let Some((name, _)) = parsed
+            .language_errors()
+            .find(|(name, _)| field.is_none_or(|key| key == *name))
+        {
+            eprintln!("Invalid entry in MD040.{name}.");
+            return None;
+        }
+        Some(parsed)
+    }
 }

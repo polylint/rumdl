@@ -153,7 +153,7 @@ enum Commands {
         /// Filter by category (use --list-categories to see options)
         #[arg(long, value_name = "CATEGORY")]
         category: Option<String>,
-        /// Include full documentation in output (for json/json-lines)
+        /// Include full Markdown documentation for one rule or each JSON/JSON Lines result
         #[arg(long)]
         explain: bool,
         /// List available categories and exit
@@ -172,8 +172,8 @@ enum Commands {
         /// Show only the default configuration values
         #[arg(long, help = "Show only the default configuration values")]
         defaults: bool,
-        /// Show only non-default configuration values (exclude defaults)
-        #[arg(long, help = "Show only non-default configuration values (exclude defaults)")]
+        /// Show only explicitly configured settings
+        #[arg(long)]
         no_defaults: bool,
         #[arg(long, help = "Output format (e.g. toml, json)")]
         output: Option<String>,
@@ -181,6 +181,9 @@ enum Commands {
     /// Start the Language Server Protocol server
     #[cfg(feature = "native")]
     Server {
+        /// Approve the startup code-block settings of a trusted absolute directory (repeatable)
+        #[arg(long = "allow-code-block-tools", value_name = "ROOT")]
+        tool_roots: Vec<std::path::PathBuf>,
         /// TCP port to listen on (for debugging)
         #[arg(long)]
         port: Option<u16>,
@@ -205,12 +208,12 @@ enum Commands {
     Import {
         /// Path to markdownlint config file (JSON/JSONC/YAML)
         file: String,
-        /// Output file path (default: .rumdl.toml)
+        /// Output file path (default: .rumdl.toml, or rumdl-config.json with --format json)
         #[arg(short, long)]
         output: Option<String>,
-        /// Output format
-        #[arg(long, default_value_t, value_enum)]
-        format: commands::import::Format,
+        /// Output format (default: the one that rumdl reads the output file as)
+        #[arg(long, value_enum)]
+        format: Option<commands::import::Format>,
         /// Show converted config without writing to file
         #[arg(long)]
         dry_run: bool,
@@ -243,7 +246,10 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigSubcommand {
-    /// Query a specific config key (e.g. global.exclude or MD013.line_length)
+    /// Query a section or key (e.g. global, MD013, or MD013.line-length)
+    ///
+    /// TOML sections preserve explicit settings unless --defaults is given.
+    /// A single key reports its effective value unless --no-defaults is given.
     Get { key: String },
     /// Show the absolute path of the configuration file that was loaded
     File {
@@ -450,10 +456,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 commands::code_block_tools_docs::handle_code_block_tools_docs(action);
             }
             #[cfg(feature = "native")]
-            Commands::Server { port, stdio, verbose } => {
+            Commands::Server {
+                port,
+                stdio,
+                verbose,
+                tool_roots,
+            } => {
                 let no_config = cli.no_config || cli.isolated;
                 let config_path = if no_config { None } else { config_path.clone() };
-                commands::server::handle_server(port, stdio, verbose, config_path, no_config);
+                commands::server::handle_server(port, stdio, verbose, config_path, no_config, tool_roots);
             }
             Commands::Import {
                 file,
@@ -470,7 +481,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 commands::completions::handle_completions(shell, list);
             }
             Commands::Clean => {
-                commands::clean::handle_clean(config_path.as_deref(), cli.no_config, cli.isolated);
+                commands::clean::handle_clean(config_path.as_deref(), cli.no_config || cli.isolated, &inline_overrides);
             }
             Commands::Version => {
                 commands::version::handle_version();

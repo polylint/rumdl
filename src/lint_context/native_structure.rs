@@ -12,14 +12,18 @@ pub(crate) struct NativePreparedStructure<'a> {
     pub(super) content: &'a str,
     pub(super) flavor: MarkdownFlavor,
     pub(super) line_offsets: Vec<usize>,
-    pub(super) code_blocks: Vec<(usize, usize)>,
+    pub(crate) code_blocks: Vec<(usize, usize)>,
     pub(super) code_block_details: Vec<CodeBlockDetail>,
+    pub(super) colon_fence_details: Vec<CodeBlockDetail>,
     pub(super) lines: Vec<LineInfo>,
     pub(super) list_blocks: Vec<ListBlock>,
     pub(super) html_block_lines: Vec<std::ops::Range<usize>>,
     pub(super) inline_code_ranges: Vec<(usize, usize)>,
     pub(super) code_span_ranges: Vec<(usize, usize)>,
     pub(crate) inline_config: InlineConfig,
+    /// The code of each `highlight` shortcode written on one line.
+    pub(super) highlight_spans: Vec<(usize, usize)>,
+    pub(super) template_literals: Vec<(usize, usize)>,
     pub(super) obsidian: super::ObsidianFenceInput,
     pub(super) front_matter_end: usize,
     pub(super) code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>,
@@ -31,10 +35,13 @@ pub(crate) struct NativePreparedStructure<'a> {
 /// their source revision and cannot initialize links, references or tables.
 pub(crate) struct NativeListSource<'a, 's> {
     pub(crate) content: &'s str,
+    /// See [`LintContext::parser_input`].
+    parser_input: &'s str,
     pub(crate) flavor: MarkdownFlavor,
     pub(crate) lines: &'a [LineInfo],
     pub(crate) list_blocks: &'a [ListBlock],
     pub(crate) code_block_details: &'a [CodeBlockDetail],
+    colon_fence_details: &'a [CodeBlockDetail],
     fenced_blocks: OnceLock<FencedBlockIndex>,
     html_block_lines: &'a [std::ops::Range<usize>],
     offsets: &'a [usize],
@@ -64,10 +71,12 @@ impl NativePreparedStructure<'_> {
     pub(crate) fn list_source(&self) -> NativeListSource<'_, '_> {
         NativeListSource {
             content: self.content,
+            parser_input: self.content,
             flavor: self.flavor,
             lines: &self.lines,
             list_blocks: &self.list_blocks,
             code_block_details: &self.code_block_details,
+            colon_fence_details: &self.colon_fence_details,
             fenced_blocks: OnceLock::new(),
             html_block_lines: &self.html_block_lines,
             offsets: &self.line_offsets,
@@ -87,10 +96,12 @@ impl LintContext<'_> {
     pub(crate) fn native_list_source(&self) -> NativeListSource<'_, '_> {
         NativeListSource {
             content: self.content,
+            parser_input: self.parser_input(),
             flavor: self.flavor,
             lines: &self.lines,
             list_blocks: &self.list_blocks,
             code_block_details: &self.code_block_details,
+            colon_fence_details: &self.colon_fence_details,
             fenced_blocks: OnceLock::new(),
             html_block_lines: &self.html_block_lines,
             offsets: &self.line_offsets,
@@ -193,6 +204,18 @@ impl NativeListSource<'_, '_> {
             .map(|&index| &self.code_block_details[index])
     }
 
+    /// Whether an Azure DevOps colon code fence opens on the line.
+    pub(crate) fn colon_fence_opens_on_line(&self, info: &LineInfo) -> bool {
+        self.colon_fence_details
+            .binary_search_by_key(&info.byte_offset, |fence| fence.start)
+            .is_ok()
+    }
+
+    /// See [`LintContext::is_in_colon_fence`].
+    pub(crate) fn is_in_colon_fence(&self, pos: usize) -> bool {
+        super::in_details(self.colon_fence_details, pos)
+    }
+
     pub(crate) fn front_matter_end_line(&self) -> usize {
         self.front_matter_end
     }
@@ -249,7 +272,7 @@ impl NativeListSource<'_, '_> {
         }
         let without_math = self.without_math.get_or_init(|| {
             if self.has_dollar {
-                crate::utils::parser_options::code_span_ranges_without_math(self.content)
+                crate::utils::parser_options::code_span_ranges_without_math(self.parser_input)
             } else {
                 Vec::new()
             }
@@ -416,6 +439,7 @@ mod tests {
             "---\ntitle: hi\n---\n- item\n    continuation\n",
             "# Heading\n- item\n    continuation\n",
             "- élève\n\tcontinuación\n",
+            "- item\n\n::: mermaid\nA --> B\n:::\n    outer\n",
         ];
         for flavor in crate::format_proof::ALL_FLAVORS {
             for left in fragments {

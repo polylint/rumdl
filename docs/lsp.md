@@ -22,6 +22,36 @@ rumdl server --verbose
 rumdl server --port 9257
 ```
 
+The server skips [external code-block tools](code-block-tools.md) by default.
+Markdown diagnostics and language-tag checks still run. To permit commands,
+review the folder, installed tools and configuration first. Pass the absolute
+path of each trusted folder at startup. For example, on macOS or Linux:
+
+```bash
+rumdl server --stdio --allow-code-block-tools "$PWD"
+```
+
+The server records each folder's effective code-block tool settings at startup.
+It runs external checks only for existing local files inside that folder with
+matching settings. A nested folder with different settings needs its own
+`--allow-code-block-tools <ROOT>`. The closest approved folder takes precedence.
+Unsaved edits to an existing file are supported. Untitled buffers, missing files
+and links outside the approved folder cannot use external tools.
+
+Adding an editor workspace or changing client settings cannot grant permission.
+An editor-only `configPath` cannot approve different tools. To use them, put
+their settings in the trusted folder's configuration or pass a reviewed
+`--config` at server startup. A folder whose configuration could not load
+at startup needs a restart after repair.
+
+If tool settings change, review them and restart to approve the changes. Restoring
+the approved settings also resumes checks. Restart without the flag to revoke
+access. For TCP, the same startup approvals apply to every connection.
+
+Tools run with your permissions and can change files. Approval covers the
+folder's tools, including local installations and their own configuration.
+It does not pin executable contents or sandbox their behavior.
+
 ## Capabilities
 
 The rumdl LSP server provides:
@@ -65,9 +95,11 @@ Some text.<!-- rumdl-disable-line asdf -->
 These are the same problems `rumdl check` prints as `[inline config warning]`, and
 [`--deny-config-warnings`](usage/cli.md#exit-codes) makes them fail a run.
 
-Problems in a config *file* (an unknown rule or option, a config that could not be
-loaded) are not attached to a document, so they go to the server log instead. Start
-the server with `--verbose` to see them.
+Problems in a config *file* (an unknown rule or option, a value that cannot be used,
+a config that could not be loaded) are not attached to a document. The server sends
+each one once to the editor's log for language servers instead, together with the
+rules in the editor's own settings that it does not know and the values there that it
+cannot use.
 
 ### Code block language completion
 
@@ -304,20 +336,37 @@ top-level keys in camelCase, following Ruff's LSP convention:
 | `enableSymbols`                | `true`   | Document outline (`documentSymbol`) and workspace heading search (`workspace/symbol`). Set to `false` to avoid duplicate headings when another LSP provides the outline.                             |
 | `linkCompletionContentRoots`   | `[]`     | Roots for absolute-style link completion (e.g. `/img/01.webp`); defaults to the workspace roots.                                                                                                     |
 | `configPath`                   | (auto)   | Explicit path to a rumdl config file                                                                                                                                                                 |
-| `disableRules` / `enableRules` | (config) | Override which rules run                                                                                                                                                                             |
+| `disableRules` / `enableRules` | (config) | Rules not to run / the only rules to run. Both take rule IDs, aliases, and `"all"` for every rule.                                                                                                   |
 | `settings`                     | (config) | Rule overrides. `lineLength` sets the global line length; a rule key such as `MD013` sets per-rule options (e.g. `settings = { lineLength = 100 }` or `settings = { MD013 = { lineLength = 120 } }`) |
 
-The same options reach the server two ways, with slightly different nesting:
+The rule lists work like [those of a config file](global-settings.md#rule-selection-model).
+`enableRules` replaces the rules that the config file selects, and can name an
+[opt-in rule](global-settings.md#opt-in-rules). A rule that `disableRules` or the
+config file disables by name does not run. `disableRules = ["all"]` turns off every
+rule except those named in `enableRules`, or without it, in `enable` of the config
+file. `enabled` in the options of a rule adds that rule to the ones that run
+(`true`), even if `disableRules` names it, or takes it out (`false`). A rule that
+the config file disables stays off.
 
-- **Initialization options** (`init_options` in `vim.lsp.config`): the top-level
-  keys above are passed directly, and rule overrides go under `settings`, e.g.
-  `init_options = { settings = { lineLength = 100 } }`.
-- **Workspace configuration** (`settings` in `vim.lsp.config`, sent via
-  `workspace/didChangeConfiguration`): everything is nested under a `rumdl`
-  section, with rule overrides directly under it, e.g.
-  `settings = { rumdl = { lineLength = 100 } }`.
+The settings reach the server two ways, and mean the same in both:
 
-Both are honored; use whichever your client makes easier.
+- **Initialization options** (`init_options` in `vim.lsp.config`), sent once when
+  the server starts.
+- **Workspace configuration** (`settings` in `vim.lsp.config`), sent via
+  `workspace/didChangeConfiguration` at any time.
+
+Use whichever your client makes easier. In both, a `rumdl` section around the
+settings is optional, and rule overrides can stand under `settings` or directly next
+to the other keys. These two are the same:
+
+```lua
+init_options = { enableSymbols = false, settings = { lineLength = 100 } }
+settings = { rumdl = { enableSymbols = false, lineLength = 100 } }
+```
+
+A change keeps the settings it does not name, except that the rule overrides in it
+replace all earlier ones. A setting that the server cannot use is reported in the
+editor's log for language servers, and the others still apply.
 
 For example, to run rumdl alongside a navigation-focused Markdown LSP (such as
 marksman or markdown-oxide) as a pure linter/formatter - keeping its diagnostics,
@@ -337,10 +386,9 @@ vim.lsp.config("rumdl", {
 })
 ```
 
-These keys are read from the server's initialization options, so any editor that
-can pass `initializationOptions` to a language server can set them. Capability
-flags like `enableSymbols` are negotiated when the server starts, so changes take
-effect after the server (re)starts.
+Any editor that can pass `initializationOptions` to a language server can set these.
+Capability flags like `enableSymbols` are negotiated when the server starts, so
+changes take effect after the server (re)starts.
 
 ## Troubleshooting
 

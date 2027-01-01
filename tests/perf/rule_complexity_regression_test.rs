@@ -15,8 +15,10 @@
 //!
 //! ## When These Tests Run
 //!
-//! These tests run in the `performance` profile with serial execution to
-//! minimize system noise. They are excluded from `ci` and `dev` profiles.
+//! The complexity target runs these cases concurrently on Linux. Use
+//! `MeasurementClock` for all timings so scheduling delays are excluded.
+//! Other platforms run one case at a time.
+//! These tests are excluded from the `ci` and `dev` profiles.
 //!
 //! To run manually:
 //! ```sh
@@ -25,6 +27,7 @@
 //! make test-complexity
 //! ```
 
+use rumdl_lib::config::flavor::DollarMath;
 use rumdl_lib::config::{Config, MarkdownFlavor};
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::{Fix, LintWarning, Rule, Severity};
@@ -34,6 +37,7 @@ use rumdl_lib::rules::md013_line_length::md013_config::{MD013Config, ReflowMode}
 use rumdl_lib::rules::*;
 use rumdl_lib::types::LineLength;
 use rumdl_lib::utils::fix_utils::apply_warning_fixes;
+use rumdl_lib::utils::text_reflow::{ReflowOptions, reflow_line};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(not(unix))]
@@ -269,6 +273,55 @@ fn test_mdx_jsx_positions_linear_complexity() {
     assert_linear_complexity("MDX JSX positions", &durations, 3.0);
 }
 
+/// The start of a list in a component is looked up once per item.
+#[test]
+fn test_mdx_component_lists_linear_complexity() {
+    // The last one closes a component on the line where the next one opens.
+    for item in ["- x\n", "1. x\n", "\n- x\n\n</Tab><Tab>\n"] {
+        let durations: Vec<_> = [2048, 4096, 8192]
+            .into_iter()
+            .map(|count| {
+                let content = format!("- a\n\n<Tab>\n\n{}\n</Tab>\n", item.repeat(count));
+                let mut times: Vec<_> = (0..5)
+                    .map(|_| {
+                        // A new context each time: it keeps what the first check looked up.
+                        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+                        let start = MeasurementClock::now();
+                        assert!(MD007ULIndent::default().check(&ctx).unwrap().is_empty());
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                times[times.len() / 2]
+            })
+            .collect();
+        assert_linear_complexity("MDX component lists", &durations, 3.0);
+    }
+}
+
+/// Backticks that open no code span are looked up once per line.
+#[test]
+fn test_mdx_unmatched_backticks_linear_complexity() {
+    let durations: Vec<_> = [256, 512, 1024]
+        .into_iter()
+        .map(|count| {
+            // Every run has a width of its own, so the content grows fourfold.
+            let line: String = (1..count).map(|width| "`".repeat(width) + " ").collect();
+            let content = format!("x {line}\n");
+            let mut times: Vec<_> = (0..5)
+                .map(|_| {
+                    let start = MeasurementClock::now();
+                    std::hint::black_box(LintContext::new(&content, MarkdownFlavor::MDX, None));
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2]
+        })
+        .collect();
+    assert_linear_complexity("MDX unmatched backticks", &durations, 6.0);
+}
+
 #[test]
 fn test_mdx_links_linear_complexity() {
     let durations: Vec<_> = [1024, 2048, 4096]
@@ -388,6 +441,22 @@ fn test_md049_warning_filter_linear_complexity() {
     }
 }
 
+/// Only the outer levels of nested spans may be parsed again to check a fix.
+#[test]
+fn test_md050_nested_strong_linear_complexity() {
+    let rule = MD050StrongStyle::new(strong_style::StrongStyle::Asterisk);
+    let times: Vec<_> = [400, 800, 1600]
+        .into_iter()
+        .map(|count| {
+            let content = format!("{}x*y{}\n", "__a ".repeat(count), " b__".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), count);
+            measure_rule_time(&rule, &content, 5)
+        })
+        .collect();
+    assert_linear_complexity("MD050 nested strong", &times, 3.0);
+}
+
 /// Workspace extraction must reuse character columns and searches for later
 /// angle destinations, including a failed search over an angle-free suffix.
 #[test]
@@ -431,6 +500,48 @@ fn test_workspace_link_extraction_linear_complexity() {
             .collect();
         assert_linear_complexity(&format!("workspace {name}"), &times, 3.0);
     }
+}
+
+/// Both rules contribute the same relative links, and MD057 also records
+/// root-relative links. Measure merging into the index after parsing is warm.
+#[test]
+fn workspace_link_merge_linear_complexity() {
+    let fragments = MD051LinkFragments::default();
+    let targets = MD057ExistingRelativeLinks::new();
+    let times: Vec<_> = [1024, 2048, 4096]
+        .into_iter()
+        .map(|count| {
+            let content = "[page](guide.md?x#part) [root](/guide.md)\n\n".repeat(count);
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let build = || {
+                let mut index = rumdl_lib::workspace_index::FileIndex::new();
+                fragments.contribute_to_index(&ctx, &mut index);
+                targets.contribute_to_index(&ctx, &mut index);
+                index
+            };
+            let index = build();
+            assert_eq!(index.cross_file_links.len(), count);
+            assert_eq!(index.root_relative_links.len(), count);
+            assert!(
+                index
+                    .cross_file_links
+                    .iter()
+                    .all(|link| link.target_path == "guide.md?x")
+            );
+            let mut samples = (0..5)
+                .map(|_| {
+                    let clock = MeasurementClock::now();
+                    let index = build();
+                    let elapsed = clock.elapsed();
+                    std::hint::black_box(index);
+                    elapsed
+                })
+                .collect::<Vec<_>>();
+            samples.sort();
+            samples[2]
+        })
+        .collect();
+    assert_linear_complexity("workspace link merge", &times, 3.0);
 }
 
 /// A source path is essential: MD057 otherwise skips filesystem diagnostics.
@@ -1235,6 +1346,11 @@ fn test_md063_heading_regions_linear_complexity() {
         ("formatting", "é日本🙂 **strong** *emphasis* `code` ", 1),
         ("html-code", "<span>word</span> `code` ", 0),
         ("links", "[word](target) `code` ", 1),
+        ("titled links", "[word](target \"<b>\") ", 1),
+        ("unclosed destinations", "[word](", 1),
+        ("unclosed bracketed destinations", "[word](<", 1),
+        ("unclosed titles", "[word](target (", 1),
+        ("separators in a URL", "$a://", 1),
     ] {
         let times: Vec<_> = [2048, 4096, 8192]
             .into_iter()
@@ -1248,6 +1364,139 @@ fn test_md063_heading_regions_linear_complexity() {
             .collect();
         assert_linear_complexity(&format!("MD063 heading regions {name}"), &times, 3.0);
     }
+}
+
+/// A digit after each closing `$` makes the one before it text, which exposes the next.
+#[test]
+fn test_md063_prices_in_math_linear_complexity() {
+    let rule = MD063HeadingCapitalization::default();
+    let times: Vec<_> = [4096, 8192, 16384]
+        .into_iter()
+        .map(|count| {
+            let content = format!("# {}x{}\n", "$a{".repeat(count), "}$1".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD063 prices in math", &times, 3.0);
+}
+
+/// An opening delimiter whose only closer is in the code of a shortcode is passed once.
+#[test]
+fn test_md013_openers_before_a_highlight_linear_complexity() {
+    let times: Vec<_> = [4096, 8192, 16384]
+        .into_iter()
+        .map(|count| {
+            let text = format!(
+                "{} x {{{{< highlight go >}}}}]] code {{{{< /highlight >}}}} end",
+                "[[".repeat(count)
+            );
+            let mut samples: Vec<_> = (0..3)
+                .map(|_| {
+                    let start = MeasurementClock::now();
+                    std::hint::black_box(reflow_line(&text, &ReflowOptions::default()));
+                    start.elapsed()
+                })
+                .collect();
+            samples.sort();
+            samples[1]
+        })
+        .collect();
+    assert_linear_complexity("reflow of openers before a highlight", &times, 3.0);
+}
+
+/// The text of an image inside another is copied once, with the outermost.
+#[test]
+fn test_md063_nested_images_linear_complexity() {
+    let rule = MD063HeadingCapitalization::default();
+    let times: Vec<_> = [16384, 32768, 65536]
+        .into_iter()
+        .map(|count| {
+            let content = format!("# {}a b{}\n", "![".repeat(count), "](u)".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert!(!rule.should_skip(&ctx));
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD063 nested images", &times, 3.0);
+}
+
+/// The body of a shortcode is masked once, however many others it holds, and a line
+/// is read once, however many shortcodes are on it.
+#[test]
+fn test_many_highlight_shortcodes_linear_complexity() {
+    let nested = |end: &str, count: usize| {
+        let opened = format!("{{{{< highlight c >}}}}{end}").repeat(count);
+        format!(
+            "# T\n\n{opened}{}",
+            format!("{{{{< /highlight >}}}}{end}").repeat(count)
+        )
+    };
+    let title = |count: usize| {
+        let codes = "{{< highlight c >}}a{{< /highlight >}} ".repeat(count);
+        format!("# T\n\n[a][r]\n\n[r]: http://e.com \"{codes}\"\n")
+    };
+    let side_by_side = |count: usize| {
+        let codes = "{{< highlight c >}}a{{< /highlight >}} ".repeat(count);
+        format!("# T\n\n{codes}\n")
+    };
+    assert_highlights_are_linear("nested on lines", |count| nested("\n", count));
+    assert_highlights_are_linear("nested on one line", |count| nested("", count));
+    assert_highlights_are_linear("nested around one line ending", |count| {
+        // Only this many make a scan for the line ending from each one stand out.
+        let count = 8 * count;
+        let opened = format!("{{{{< highlight c \"{}\" >}}}}", "o".repeat(100)).repeat(count);
+        let closed = "{{< /highlight >}}".repeat(count);
+        format!("# T\n\n{opened}\n{closed}\n")
+    });
+    let in_a_fence = |count: usize| {
+        let opened = "{{< highlight c >}}\n\n".repeat(count);
+        let closed = "{{< /highlight >}}\n".repeat(count);
+        format!("# T\n\n{opened}```text\n{closed}```\n")
+    };
+    let nested_in_a_fence = |count: usize| {
+        let opened = "{{< highlight c >}}\n".repeat(count);
+        let closed = "{{< /highlight >}}\n".repeat(count);
+        format!("# T\n\n```text\n{opened}{closed}```\n")
+    };
+    assert_highlights_are_linear("paired in an open fence", |count| {
+        let paired = "{{< highlight c >}}{{< /highlight >}} ".repeat(count);
+        format!("# T\n\n```text\n{paired}\n")
+    });
+    assert_highlights_are_linear("closed in a code span", |count| {
+        // Only this many make a scan of the span from each closing tag stand out.
+        let count = 8 * count;
+        let opened = "{{< highlight c >}}\n\n".repeat(count);
+        let closed = "{{< /highlight >}}".repeat(count);
+        format!("# T\n\n{opened}`{closed}`\n")
+    });
+    assert_highlights_are_linear("side by side", side_by_side);
+    assert_highlights_are_linear("closed in a fence", in_a_fence);
+    assert_highlights_are_linear("nested in a fence", nested_in_a_fence);
+    assert_highlights_are_linear("in a title", title);
+}
+
+fn assert_highlights_are_linear(name: &str, document: impl Fn(usize) -> String) {
+    let times: Vec<_> = [2000, 4000, 8000]
+        .into_iter()
+        .map(|count| {
+            let content = document(count);
+            let mut samples: Vec<_> = (0..5)
+                .map(|_| {
+                    let start = MeasurementClock::now();
+                    let ctx = LintContext::new(&content, MarkdownFlavor::Hugo, None);
+                    let elapsed = start.elapsed();
+                    std::hint::black_box(ctx);
+                    elapsed
+                })
+                .collect();
+            samples.sort();
+            samples[2]
+        })
+        .collect();
+    assert_linear_complexity(&format!("highlight shortcodes {name}"), &times, 3.0);
 }
 
 /// Dense code blocks inside one list item must not rescan all earlier lines
@@ -1936,6 +2185,23 @@ fn generate_single_line_code_spans(num_spans: usize) -> String {
 
     for _ in 0..num_spans {
         content.push_str("`a ` ");
+    }
+    content.push('\n');
+
+    content
+}
+
+/// Generate one line of code spans that each end in a space MD038 would trim
+/// (tests MD038)
+///
+/// Every span on the line is a candidate for the trailing-space check, which
+/// asks whether only indentation and quote markers come before the space.
+fn generate_single_line_trailing_space_spans(num_repeats: usize) -> String {
+    let mut content = String::with_capacity(num_repeats * 12 + 32);
+    content.push_str("# Inline Code\n\n");
+
+    for _ in 0..num_repeats {
+        content.push_str("`a ``b ```c ");
     }
     content.push('\n');
 
@@ -2954,6 +3220,73 @@ fn test_md013_mkdocs_tab_and_nested_references_linear_complexity() {
     assert_linear_complexity("MD013 nested MkDocs references", &times, 3.0);
 }
 
+/// An attribute list holds no sentence end, so the elements in its value are
+/// read once rather than with everything in front of them each time. The
+/// apostrophe matters: the element tokenizer reads such a list as text.
+#[test]
+fn test_md013_elements_in_an_attribute_value_linear_complexity() {
+    for reflow_mode in [ReflowMode::SentencePerLine, ReflowMode::SemanticLineBreaks] {
+        let rule = MD013LineLength::from_config_struct(MD013Config {
+            // No width, which would wrap the long value between words.
+            line_length: LineLength::new(0),
+            reflow: true,
+            reflow_mode,
+            dollar_math: Some(DollarMath::Pandoc),
+            ..Default::default()
+        });
+        for element in ["`x`", "*x*"] {
+            let times: Vec<_> = [1000, 2000, 4000]
+                .into_iter()
+                .map(|size| {
+                    let list = format!(
+                        "{{:title=\"It's easy. {}Done.\"}}",
+                        format!("Use {element} now! ").repeat(size)
+                    );
+                    let input = format!("See [guide](guide.md){list} here. Then stop.\n");
+                    let ctx = LintContext::new(&input, MarkdownFlavor::Hugo, None);
+                    let warnings = rule.check(&ctx).unwrap();
+                    assert!(warnings.iter().any(|w| {
+                        w.fix
+                            .as_ref()
+                            .is_some_and(|fix| fix.replacement.contains(&format!("{list} here.\nThen stop.")))
+                    }));
+                    measure_rule_time_with_context(&rule, &ctx, 3)
+                })
+                .collect();
+            assert_linear_complexity("MD013 elements in an attribute value", &times, 3.0);
+        }
+    }
+}
+
+/// The part of an attribute list behind its last space is walked once, however
+/// long it is.
+#[test]
+fn test_md013_long_attribute_value_without_spaces_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(0),
+        reflow: true,
+        reflow_mode: ReflowMode::SentencePerLine,
+        dollar_math: Some(DollarMath::Pandoc),
+        ..Default::default()
+    });
+    let times: Vec<_> = [5000, 10000, 20000]
+        .into_iter()
+        .map(|size| {
+            let list = format!("{{key=\"{}\"}}", "a".repeat(size));
+            let input = format!("See {list} here. Then stop.\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Hugo, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert!(warnings.iter().any(|w| {
+                w.fix
+                    .as_ref()
+                    .is_some_and(|fix| fix.replacement.contains(&format!("{list} here.\nThen stop.")))
+            }));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 attribute value without spaces", &times, 3.0);
+}
+
 /// An unclosed destination must leave a later link available without
 /// rescanning the entire paragraph for every unmatched opener.
 #[test]
@@ -2978,6 +3311,47 @@ fn test_md013_pandoc_unclosed_destinations_linear_complexity() {
         })
         .collect();
     assert_linear_complexity("MD013 unclosed Pandoc destinations", &times, 3.0);
+}
+
+/// The splitters run once per output line, so none of them may scan or measure
+/// the rest of the paragraph.
+#[test]
+fn test_md013_text_before_a_parenthetical_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(80),
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    for (name, unit, aside) in [
+        ("plain words", "word ", ""),
+        ("break words", "word and item ", ""),
+        ("calls", "f(x) ", ""),
+        ("negative numbers", "-1 ", ""),
+        ("a run of spaces", " ", ""),
+        ("unmatched brackets", "[a ", ""),
+        ("a long address", "word ", "/path"),
+        (
+            "words and code spans",
+            "word word word word word word word word word word word word ",
+            " `x`",
+        ),
+    ] {
+        let times: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|size| {
+                let input = format!(
+                    "Values {}(see https://example.com{}).\n",
+                    unit.repeat(size),
+                    aside.repeat(size)
+                );
+                let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+                assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+                measure_rule_time_with_context(&rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD013 {name} before a parenthetical"), &times, 3.0);
+    }
 }
 
 /// Every overlong source line gets a diagnostic with the same edit.
@@ -3322,6 +3696,22 @@ fn test_md054_long_line_linear_complexity() {
 /// reading takes is found in one lookup, and so is the close of each fence, so
 /// neither a paragraph of open labels, a long list of definitions nor a run of
 /// unclosed fences is rescanned once per line.
+/// Links on one line must not each scan that line for what can end it.
+#[test]
+fn test_md054_title_of_several_lines_linear_complexity() {
+    let rule = MD054LinkImageStyle::new(false, false, false, true, false, false);
+    let times: Vec<_> = [2000, 4000, 8000]
+        .into_iter()
+        .map(|size| {
+            let input = format!("{}\n\n[b]: /u \"one\n    two\"\n", "[a][b] ".repeat(size));
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), size);
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD054 title of several lines", &times, 3.0);
+}
+
 #[test]
 fn test_md054_definition_reading_linear_complexity() {
     let rule = MD054LinkImageStyle::new(true, true, true, false, true, true);
@@ -3500,6 +3890,35 @@ fn test_md051_linear_complexity() {
 }
 
 #[test]
+fn test_md073_missing_toc_linear_complexity() {
+    let sizes = [500, 1000, 2000];
+    let iterations = 5;
+    let mut config = Config::default();
+    config.rules.insert(
+        "MD073".into(),
+        rumdl_lib::config::RuleConfig {
+            severity: None,
+            values: toml::from_str("enabled = true\nrequired-over-lines = 20").unwrap(),
+        },
+    );
+    let rule = MD073TocValidation::from_config(&config);
+
+    let durations: Vec<_> = sizes
+        .iter()
+        .map(|&size| {
+            let content = generate_heading_document(size);
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].fix.is_some());
+            measure_rule_time_with_context(rule.as_ref(), &ctx, iterations)
+        })
+        .collect();
+
+    assert_linear_complexity("MD073 missing TOC", &durations, 3.0);
+}
+
+#[test]
 fn test_md053_linear_complexity() {
     let sizes = [500, 1000, 2000];
     let iterations = 5;
@@ -3603,6 +4022,26 @@ fn test_md038_same_line_spans_linear_complexity() {
         .collect();
 
     assert_linear_complexity("MD038 (same-line spans)", &durations, 6.0);
+}
+
+/// Whether the space before a closing backtick follows only layout is answered
+/// from the space backwards, not by reading the line again from its start for
+/// every span on it.
+#[test]
+fn test_md038_trailing_spaces_on_one_long_line_linear_complexity() {
+    let sizes = [1000, 2000, 4000];
+    let iterations = 3;
+    let rule = MD038NoSpaceInCode::new();
+
+    let durations: Vec<_> = sizes
+        .iter()
+        .map(|&size| {
+            let content = generate_single_line_trailing_space_spans(size);
+            measure_rule_time(&rule, &content, iterations)
+        })
+        .collect();
+
+    assert_linear_complexity("MD038 (trailing spaces on one long line)", &durations, 3.0);
 }
 
 #[test]
@@ -3912,7 +4351,7 @@ fn table_confirmation_linear_complexity() {
     let build = |count: usize| "- x\n\n|a|b|\n|-|-|\n\n".repeat(count);
     let measure = |count: usize| {
         let content = build(count);
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(ctx.table_blocks.len(), count);
@@ -3934,7 +4373,7 @@ fn carved_table_confirmation_linear_complexity() {
     // container from its opener.
     let measure = |count: usize| {
         let content = format!("!!! note\n\n{}", "    |a|b|\n    |-|-|\n\n".repeat(count));
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx = rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::MkDocs, None);
         assert_eq!(ctx.table_blocks.len(), count);
         start.elapsed().as_secs_f64()
@@ -3954,7 +4393,7 @@ fn flavor_masked_header_confirmation_linear_complexity() {
     // masks must be looked up without scanning all the others.
     let measure = |pipes: usize| {
         let content = format!("a | `{}`\n-|-\n", "x|".repeat(pipes));
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx = rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::MkDocs, None);
         assert_eq!(ctx.table_blocks.len(), 1);
         start.elapsed().as_secs_f64()
@@ -3974,7 +4413,7 @@ fn rejected_definition_table_confirmation_linear_complexity() {
     // scan every definition.
     let measure = |count: usize| {
         let content = "term\n:warning:\n\n|a|b|\n|-|-|\n\n".repeat(count);
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(ctx.table_blocks.len(), count);
@@ -3995,7 +4434,7 @@ fn rejected_definition_run_confirmation_linear_complexity() {
     // non-blank lines: each table must not rescan the run above it.
     let measure = |count: usize| {
         let content = format!("term\n:warning:\n\n{}", "# s\n|a|b|\n|-|-|\n".repeat(count));
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(ctx.table_blocks.len(), count);
@@ -4020,7 +4459,7 @@ fn nested_list_table_confirmation_linear_complexity() {
             "  - c\n".repeat(count),
             "\n  |a|b|\n  |-|-|\n".repeat(count)
         );
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert!(!ctx.table_blocks.is_empty());
