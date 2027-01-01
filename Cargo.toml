@@ -1,6 +1,6 @@
 [package]
 name = "polylint-rumdl"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.98.0"
 description = "Polylint's internal fork of rumdl. Use the rumdl crate instead."
@@ -37,6 +37,27 @@ codegen-units = 1    # One unit, so LTO sees everything. Fat LTO + 1 unit costs
                      # the dev profile is unaffected. Do not lower opt-level to
                      # shrink further: "s" costs 15% CPU and "z" costs 113%.
 
+# Nextest starts a fresh process for each test. Speed up repeated regex
+# compilation and Markdown parsing while keeping debug assertions enabled.
+[profile.test.package.regex-automata]
+opt-level = 2
+
+[profile.test.package.regex-syntax]
+opt-level = 2
+
+[profile.test.package.memchr]
+opt-level = 2
+
+[profile.test.package.pulldown-cmark]
+opt-level = 2
+
+# The rendering oracles run for each generated Markdown case.
+[profile.test.package.comrak]
+opt-level = 2
+
+[profile.test.package.markdown]
+opt-level = 2
+
 # CodSpeed benchmarks (`make bench-codspeed`). Thin LTO keeps the eight bench
 # binaries buildable in CI; comparisons are between two builds of this same
 # profile, so the gap to the fat-LTO release profile does not skew them.
@@ -59,7 +80,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde-saphyr = "3.1.0"
 toml = "1.2"
-thiserror = "2.0.21"
+thiserror = "2.0.23"
 globset = "0.4.22"
 indexmap = { version = "2", features = ["serde"] }
 log = "0.4.35"
@@ -72,9 +93,9 @@ unicase = "2.10"
 unicode-id = { version = "0.3", features = ["no_std"] }
 # MDX JavaScript boundaries. Oxc 0.163 needs Rust 1.98, which sets our minimum;
 # regular-expression validation is unnecessary for boundaries.
-oxc_parser = { version = "0.163.0", default-features = false }
-oxc_allocator = "0.163.0"
-oxc_span = "0.163.0"
+oxc_parser = { version = "0.164.0", default-features = false }
+oxc_allocator = "0.164.0"
+oxc_span = "0.164.0"
 regex = "1.13"
 toml_edit = "0.25"
 dyn-clone = "1"
@@ -85,6 +106,7 @@ percent-encoding = "2.3"
 pep440_rs = { version = "0.7.3", default-features = false }
 
 # LSP dependencies (native only)
+tower = { version = "0.4", default-features = false, features = ["util"], optional = true }
 tower-lsp = { version = "0.20", optional = true }
 # LSP needs async file/stdio/TCP I/O, tasks, synchronization, timers and macros.
 # Keep the existing parking_lot runtime locks; process and signal support are
@@ -123,6 +145,7 @@ default = ["parallel", "native"]
 parallel = ["rayon"]
 profiling = []
 native = [
+    "dep:tower",
     "tower-lsp",
     "tokio",
     "env_logger",

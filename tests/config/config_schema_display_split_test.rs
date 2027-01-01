@@ -246,7 +246,10 @@ fn config_display_distinguishes_unset_enable_from_an_empty_list() {
         let expected_json = explicit.then(|| serde_json::json!([]));
         assert_eq!(json["global"].get("enable"), expected_json.as_ref());
         let toml: toml::Value = toml::from_str(&run(&["--no-defaults", "--output", "toml"])).unwrap();
-        assert_eq!(toml["global"].get("enable").is_some(), explicit);
+        assert_eq!(
+            toml.get("global").and_then(|global| global.get("enable")),
+            explicit.then(|| toml::Value::Array(Vec::new())).as_ref()
+        );
         let queried = run(&["get", "global.enable"]);
         assert!(queried.starts_with(if explicit {
             "global.enable = []"
@@ -469,12 +472,20 @@ fn config_listing_shows_effective_toc_indent() {
         "indent = 2 [from default]",
         "max-level = 4 [from default]",
         "min-level = 2 [from default]",
+        "required-over-lines = 0 [from default]",
     ];
     for (config, full, non_default) in [
         ("", &unset[..], &[][..]),
         (
             "[MD007]\nindent = 4\n",
-            &[unset[0], unset[1], "indent = 4 [from .rumdl.toml]", unset[3], unset[4]][..],
+            &[
+                unset[0],
+                unset[1],
+                "indent = 4 [from .rumdl.toml]",
+                unset[3],
+                unset[4],
+                unset[5],
+            ][..],
             &[][..],
         ),
         (
@@ -485,7 +496,7 @@ fn config_listing_shows_effective_toc_indent() {
         (
             "[MD007]\nindent = 4\n[MD073]\nenabled = true\n",
             &["enabled = true [from .rumdl.toml]", "indent = 4 [from .rumdl.toml]"][..],
-            &["enabled = true [from .rumdl.toml]", "indent = 4 [from .rumdl.toml]"][..],
+            &["enabled = true [from .rumdl.toml]"][..],
         ),
         (
             "[MD007]\nindent = 4\n[MD073]\nindent = 3\n",
@@ -495,7 +506,7 @@ fn config_listing_shows_effective_toc_indent() {
         (
             "[MD073]\nindent = 12\n",
             &["indent = 8 [from .rumdl.toml]"][..],
-            &["indent = 8 [from .rumdl.toml]"][..],
+            &["indent = 12 [from .rumdl.toml]"][..],
         ),
     ] {
         fs::write(dir.path().join(".rumdl.toml"), config).unwrap();

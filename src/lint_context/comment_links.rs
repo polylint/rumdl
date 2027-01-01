@@ -16,8 +16,8 @@
 
 use super::LintContext;
 use super::link_destinations::{BodyLinkDestination, destination_after, split_fragment};
-use crate::utils::parser_options::rumdl_parser_options_for;
-use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
+use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
 use std::ops::Range;
 
 /// One link of a comment, owned so the shared destination view can borrow it.
@@ -125,6 +125,15 @@ impl<'a> LintContext<'a> {
     }
 }
 
+/// Every inline link needs a literal opening bracket inside a comment.
+/// If a second opener precedes the close, or the close is missing, let
+/// the Markdown parser decide which delimiters belong to the comment.
+fn may_have_comment_link(body: &str) -> bool {
+    body.split("<!--")
+        .skip(1)
+        .any(|part| part.split_once("-->").is_none_or(|(comment, _)| comment.contains('[')))
+}
+
 /// Reads every comment the parser reports and collects the inline links of
 /// their interiors.
 fn extract(ctx: &LintContext<'_>) -> Vec<CommentLink> {
@@ -136,12 +145,12 @@ fn extract(ctx: &LintContext<'_>) -> Vec<CommentLink> {
         .unwrap_or(content.len());
     let body = &content[body_start..];
     let mut links = Vec::new();
-    if !body.contains("<!--") {
+    if !may_have_comment_link(body) {
         return links;
     }
     let mut image_depth = 0usize;
     let mut block: Option<Vec<(Range<usize>, String)>> = None;
-    for (event, range) in Parser::new_ext(body, rumdl_parser_options_for(body)).into_offset_iter() {
+    for (event, range) in document_events(body, rumdl_parser_options_for(body)) {
         match event {
             Event::Start(Tag::Image { .. }) => image_depth += 1,
             Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
@@ -231,7 +240,7 @@ fn read_comment(ctx: &LintContext<'_>, raw: &Mapped, inline: bool, out: &mut Vec
 fn collect_links(ctx: &LintContext<'_>, interior: &Mapped, out: &mut Vec<CommentLink>) {
     let text = interior.text.as_str();
     let mut image_depth = 0usize;
-    for (event, range) in Parser::new_ext(text, rumdl_parser_options_for(text)).into_offset_iter() {
+    for (event, range) in document_events(text, rumdl_parser_options_for(text)) {
         match event {
             Event::Start(Tag::Image { .. }) => image_depth += 1,
             Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
@@ -344,6 +353,20 @@ mod tests {
 
     fn none(src: &str) {
         assert_eq!(links(src), vec![], "{src:?}");
+    }
+
+    #[test]
+    fn comment_link_candidates_keep_later_and_nested_openers() {
+        let plain = "<!-- note --> [body](file.md) <!-- another note -->";
+        assert!(!super::may_have_comment_link(plain));
+        none(plain);
+        for src in [
+            "<!-- note -->\n\n<!-- [x](a.md) -->\n",
+            "`<!--` and <!-- [x](a.md) -->\n",
+            "> <!-- note\n> [x](a.md)\n> -->\n",
+        ] {
+            one(src, "a.md", "", "a.md", "a.md");
+        }
     }
 
     #[test]

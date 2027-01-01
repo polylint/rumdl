@@ -42,6 +42,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir)
         .args(args)
+        .arg("--allow-code-block-tools")
         .output()
         .unwrap()
 }
@@ -316,6 +317,23 @@ lint-args = ["\u0000"]"#,
         assert!(!output.status.success(), "{output:?}");
         assert!(stderr(&output).contains("Invalid tool definition"), "{output:?}");
     }
+}
+
+#[test]
+fn quarto_md051_survives_a_format_only_code_block_change() {
+    let dir = setup("", "python = { format = [\"test\"] }");
+    write_tool(dir.path(), "format");
+    let part = dir.path().join("part.qmd");
+    fs::write(&part, "```python\nbad\n```\n\n[Broken](#absent)\n").unwrap();
+    fs::write(dir.path().join("main.qmd"), "# Title\n").unwrap();
+
+    let output = run(dir.path(), &["check", "--fix", "--enable", "MD051", "."]);
+    assert!(fs::read_to_string(&part).unwrap().contains("good"), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("part.qmd:5:1: [MD051]"),
+        "{output:?}"
+    );
 }
 
 #[test]

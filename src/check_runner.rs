@@ -7,6 +7,7 @@ use crate::formatter;
 use colored::*;
 use rayon::prelude::*;
 use rumdl_lib::config as rumdl_config;
+use rumdl_lib::output::OutputFormat;
 use rumdl_lib::rule::CrossFileScope;
 use rumdl_lib::workspace_index::WorkspaceIndex;
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use std::time::Instant;
 /// Context for a single check run, grouping parameters to avoid too many function arguments.
 pub struct CheckRunContext<'a> {
     pub args: &'a crate::CheckArgs,
+    pub watch_tools: Option<&'a crate::watch::ToolApprovals>,
     pub config: &'a rumdl_config::Config,
     /// The same configuration with provenance intact. `.editorconfig` layers
     /// into it, which is what lets it fill in a setting no rumdl config mentions
@@ -253,6 +255,7 @@ fn report_empty_selection(
 pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     let CheckRunContext {
         args,
+        watch_tools,
         config,
         sourced,
         quiet,
@@ -406,6 +409,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         groups: mut config_groups,
         config_warning: resolution_config_warning,
         failed_configs: _,
+        load_warnings: _,
     } = resolved;
 
     // Configuration and CLI2 ignore globs refer to the supplied pathname,
@@ -492,6 +496,33 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         return report_empty_selection(args, output_format, config, &reason);
     }
 
+    // Decide for the entire selected batch before processing or writing any file.
+    if config_groups.iter().any(|group| {
+        group.external_tools_blocked
+            && group
+                .files
+                .iter()
+                .any(|file| !rumdl_lib::doc_comment_lint::is_rust_source(Path::new(file)))
+    }) {
+        if !args.silent {
+            eprintln!(
+                "Error: External code-block tools require permission. Use --no-code-block-tools to skip them, or --allow-code-block-tools only if you trust all projects and commands in this run."
+            );
+        }
+        return CheckRunOutcome::tool_error();
+    }
+
+    if let Some(approved) = watch_tools
+        && !approved.accepts(&config_groups)
+    {
+        if !args.silent {
+            eprintln!(
+                "Error: The watched files or their code-block tool settings changed. Review them and restart with --allow-code-block-tools to approve the changes."
+            );
+        }
+        return CheckRunOutcome::tool_error();
+    }
+
     // Read and decode the entire selected batch before running any formatter.
     let preflight = if args.preflight {
         match crate::file_processor::PreflightPlan::read(&file_paths) {
@@ -515,7 +546,12 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     };
 
     // One invocation context across configuration groups, files, and phases.
-    let tool_run_state = Arc::new(rumdl_lib::code_block_tools::run_state::RunState::default());
+    use rumdl_lib::code_block_tools::run_state::RunState;
+    let tool_run_state = Arc::new(if args.allow_external_tools {
+        RunState::with_external_tools()
+    } else {
+        RunState::default()
+    });
     for group in &mut config_groups {
         group.config.code_block_tools.run_state = Some(Arc::clone(&tool_run_state));
     }
@@ -523,6 +559,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     let resolution_config_warning = resolution_config_warning
         | crate::resolution::report_only_mode_without_tools(&config_groups, args)
         | crate::resolution::report_missing_tool_binaries(&config_groups, args)
+        | crate::resolution::report_cancelled_extend_enable(config_groups.iter().map(|group| &group.config), args)
         | crate::resolution::report_site_config_problems(&config_groups, args);
 
     // A subdirectory config can opt in on its own, so the answer is only known
@@ -573,9 +610,22 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
 
     // Load the workspace index before file processing so cache-hit files can reuse
     // their existing FileIndex when the content hash still matches.
-    let cached_workspace_index = needs_cross_file.then(|| {
+    let workspace = needs_cross_file.then(|| {
         let loaded = index_load.and_then(|load| load.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-        Arc::new(loaded.unwrap_or_default())
+        // A plain Markdown file can supply headings to a Quarto document.
+        // Keep its edits only when the batch can contain such a document.
+        let fixing = args.diff || args.fix_mode != crate::FixMode::Check;
+        let track_quarto = file_paths.len() > 1
+            && (!fixing
+                || config_groups.iter().any(|group| {
+                    group.files.iter().any(|path| {
+                        group.config.get_flavor_for_file(Path::new(path)) == rumdl_config::MarkdownFlavor::Quarto
+                    })
+                }));
+        crate::file_processor::WorkspaceRun {
+            cached: loaded.unwrap_or_default(),
+            quarto_warnings: track_quarto.then(Default::default),
+        }
     });
 
     // Batch output formats need to collect all warnings before formatting
@@ -712,7 +762,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         effective_output_writer,
                         &group.config,
                         cache.as_ref().map(Arc::clone),
-                        cached_workspace_index.as_ref().map(Arc::clone),
+                        workspace.as_ref(),
                         project_root,
                         args.show_full_path,
                         group.cache_hashes.as_deref(),
@@ -867,7 +917,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     effective_output_writer,
                     &group.config,
                     cache.as_ref().map(Arc::clone),
-                    cached_workspace_index.as_ref().map(Arc::clone),
+                    workspace.as_ref(),
                     project_root,
                     args.show_full_path,
                     group.cache_hashes.as_deref(),
@@ -1046,10 +1096,9 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     if needs_cross_file && total_files_processed > 0 {
         let index_start = Instant::now();
 
-        // Reuse the workspace index snapshot loaded before file processing.
-        // The workers have released their handles by now, so this takes the
-        // snapshot over instead of copying it.
-        let mut workspace_index = cached_workspace_index.map(Arc::unwrap_or_clone).unwrap_or_default();
+        // The workers have released their borrows of the snapshot.
+        let run = workspace.unwrap_or_default();
+        let mut workspace_index = run.cached;
         let loaded_version = workspace_index.version();
 
         let loaded_from_cache = workspace_index.file_count() > 0;
@@ -1098,6 +1147,25 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             );
         }
 
+        // A preflight may have committed only some of its writes. Keep the
+        // diagnostics for the version of each file that actually landed.
+        let mut quarto_warnings: HashMap<_, _> = run
+            .quarto_warnings
+            .into_iter()
+            .flat_map(|pending| pending.into_inner().unwrap())
+            .filter(|report| {
+                workspace_index
+                    .get_file(&report.path)
+                    .is_some_and(|file| file.content_hash == report.hash)
+            })
+            .map(|report| (report.path.clone(), report))
+            .collect();
+
+        // A preview compares disk with the whole patch. A write compares
+        // the files that landed with their original versions.
+        let quarto_edits =
+            workspace_index.quarto_documents_with_edits(quarto_warnings.values().filter_map(|report| report.edit()));
+
         // Run cross-file checks using per-file config group rules
         let formatter = output_format.create_formatter();
         rumdl_lib::time_section!("workspace: run cross-file checks", {
@@ -1118,7 +1186,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         &workspace_index,
                         Some(&group.config),
                     );
-                    Some((file_path, result))
+                    Some((file_path, file_index, result))
                 })
                 .collect();
             // Batch entries by display path, so attaching cross-file warnings to
@@ -1129,10 +1197,50 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     batch_positions.entry(path.clone()).or_insert(position);
                 }
             }
-            for (file_path, result) in checked {
-                if let Ok(cross_file_warnings) = result
-                    && !cross_file_warnings.is_empty()
-                {
+            for (file_path, file_index, result) in checked {
+                let mut cross_file_warnings = result.unwrap_or_default();
+                let mut stream_from = 0;
+                if let Some(report) = quarto_warnings.remove(file_path) {
+                    let (mut local, mut fixed) =
+                        report.resolve(&workspace_index, file_index, quarto_edits.as_ref(), args.diff);
+                    if !fixed.is_empty() {
+                        summary_issues_fixed += fixed.len();
+                        if args.diff {
+                            // Count all original findings, but list only those
+                            // that the patch leaves unresolved.
+                            if output_format.carries_diff() {
+                                stream_from = fixed.len();
+                            }
+                            fixed.append(&mut local);
+                            local = fixed;
+                        } else {
+                            total_issues += fixed.len();
+                            if !needs_collection
+                                && !args.silent
+                                && matches!(output_format, OutputFormat::Text | OutputFormat::Full)
+                            {
+                                let display = crate::file_processor::resolve_discovered_display_path(
+                                    &file_path.to_string_lossy(),
+                                    args.show_full_path,
+                                    project_root,
+                                );
+                                crate::file_processor::write_fix_results(
+                                    &output_writer,
+                                    &display,
+                                    fixed.iter().map(|w| (w, true)),
+                                );
+                            }
+                        }
+                    }
+                    // A format preview counts local findings but writes only
+                    // the patch to the stream, just like the single-file pass.
+                    if args.diff && args.fix_mode == crate::FixMode::Format && output_format.carries_diff() {
+                        stream_from = local.len();
+                    }
+                    local.append(&mut cross_file_warnings);
+                    cross_file_warnings = local;
+                }
+                if !cross_file_warnings.is_empty() {
                     has_issues = true;
                     if !files_already_with_issues.contains(file_path) {
                         files_with_issues += 1;
@@ -1166,13 +1274,13 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         }
                     } else {
                         // Stream cross-file warnings immediately
-                        if !args.silent {
+                        if !args.silent && stream_from < cross_file_warnings.len() {
                             let file_content = rumdl_lib::encoding::read_markdown_lossy(file_path)
                                 .ok()
                                 .flatten()
                                 .unwrap_or_default();
                             let formatted = formatter.format_warnings_with_content(
-                                &cross_file_warnings,
+                                &cross_file_warnings[stream_from..],
                                 &display_path,
                                 &file_content,
                             );

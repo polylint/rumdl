@@ -25,7 +25,7 @@
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rules::md066_footnote_validation::{FOOTNOTE_DEF_PATTERN, footnote_def_position, strip_blockquote_prefix};
 use crate::utils::fix_utils::{apply_warning_fixes, filter_warnings_by_inline_config};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Clone)]
@@ -78,7 +78,7 @@ impl Rule for MD067FootnoteDefinitionOrder {
             // The shared parser can still expose references in front matter
             // or flavor-specific non-Markdown regions. Preserve those exclusions.
             let line = &ctx.lines[reference.line - 1];
-            if line.in_code_block
+            if ctx.is_footnote_reference_in_code(reference)
                 || line.in_front_matter
                 || line.in_html_comment
                 || line.in_mdx_comment
@@ -96,7 +96,7 @@ impl Rule for MD067FootnoteDefinitionOrder {
         // Second pass: collect definitions in document order
         for (line_idx, line_info) in ctx.lines.iter().enumerate() {
             // Skip special contexts
-            if line_info.in_code_block
+            if ctx.is_code_without_footnote_definition(line_idx)
                 || line_info.in_front_matter
                 || line_info.in_html_comment
                 || line_info.in_mdx_comment
@@ -228,23 +228,37 @@ fn reordering_fix(
     let mut parents = Vec::new();
     let mut parsed = HashMap::new();
     let options = crate::utils::parser_options::rumdl_parser_options_for(ctx.content);
-    for (event, range) in Parser::new_ext(ctx.content, options).into_offset_iter() {
+    let input = ctx.parser_input();
+    for (event, range) in crate::utils::parser_options::document_events(input, options) {
         match event {
             Event::Start(tag) => {
                 if let Tag::FootnoteDefinition(id) = &tag {
                     let first = ctx.lines.partition_point(|line| line.byte_offset <= range.start) - 1;
                     let mut last = ctx.lines.partition_point(|line| line.byte_offset < range.end) - 1;
                     // Blank separators belong to their slots, not the definition
-                    // that happened to precede them (including quoted blanks).
-                    while last > first
-                        && strip_blockquote_prefix(ctx.lines[last].content(ctx.content))
-                            .trim_matches([' ', '\t', '\r'])
-                            .is_empty()
-                    {
+                    // that happened to precede them. That includes quoted blanks,
+                    // but a `>` beyond the quotes around the definition is a quote
+                    // or code of its own.
+                    let label_line = ctx.lines[first].content(ctx.content);
+                    let quotes = label_line.split("[^").next().unwrap_or_default().matches('>').count();
+                    let is_blank = |line: &crate::lint_context::LineInfo| {
+                        let mut text = line.content(ctx.content).trim_start_matches([' ', '\t', '\r']);
+                        for _ in 0..quotes {
+                            text = text.strip_prefix('>').unwrap_or(text);
+                            text = text.trim_start_matches([' ', '\t', '\r']);
+                        }
+                        text.is_empty()
+                    };
+                    while last > first && is_blank(&ctx.lines[last]) {
                         last -= 1;
                     }
                     let span = ctx.lines[first].byte_offset
                         ..ctx.lines[last].byte_offset + ctx.lines[last].content(ctx.content).len();
+                    // The name as written, which the parser's input may mask.
+                    let id = input[range.clone()].find(&**id).map_or(&**id, |at| {
+                        let start = range.start + at;
+                        &ctx.content[start..start + id.len()]
+                    });
                     parsed.insert((id.to_lowercase(), first + 1), (span, parents.clone()));
                 }
                 parents.push(range.start);
@@ -267,6 +281,11 @@ fn reordering_fix(
             return None;
         }
         let last_line = ctx.lines.partition_point(|line| line.byte_offset < range.end);
+        // The parser can end a definition inside the code of a shortcode, whose
+        // tags must stay together.
+        if ctx.line_ends_in_highlight(last_line - 1) {
+            return None;
+        }
         if let Some(following) = ctx.lines.get(last_line) {
             let text = strip_blockquote_prefix(following.content(ctx.content));
             if !text.trim_matches([' ', '\t', '\r']).is_empty() && !FOOTNOTE_DEF_PATTERN.is_match(text) {
@@ -570,6 +589,28 @@ mod tests {
             (
                 "Refs[^a][^b].\n\n> [^b]: B\n>\n>     Continued B.\n>\n> [^a]: A\n",
                 "Refs[^a][^b].\n\n> [^a]: A\n>\n> [^b]: B\n>\n>     Continued B.\n",
+            ),
+            // A sample of a quote ends the first note.
+            (
+                "Refs[^a][^b].\n\n[^b]: B\n\n        >\n\n[^a]: A\n",
+                "Refs[^a][^b].\n\n[^a]: A\n\n[^b]: B\n\n        >\n",
+            ),
+            // An empty quote ends or fills the first note.
+            (
+                "Refs[^a][^b].\n\n[^b]: B\n\n    >\n\n[^a]: A\n",
+                "Refs[^a][^b].\n\n[^a]: A\n\n[^b]: B\n\n    >\n",
+            ),
+            (
+                "Refs[^a][^b].\n\n[^b]:\n\n    >\n\n[^a]: ~~~\n    code\n    ~~~\n",
+                "Refs[^a][^b].\n\n[^a]: ~~~\n    code\n    ~~~\n\n[^b]:\n\n    >\n",
+            ),
+            (
+                "Refs[^a][^b].\n\n> [^b]: B\n>\n>     >\n>\n> [^a]: A\n",
+                "Refs[^a][^b].\n\n> [^a]: A\n>\n> [^b]: B\n>\n>     >\n",
+            ),
+            (
+                "Refs[^a][^b].\n\n> > [^b]: B\n> >\n> > [^a]: A\n",
+                "Refs[^a][^b].\n\n> > [^a]: A\n> >\n> > [^b]: B\n",
             ),
             (
                 "Refs[^a][^b].\n\n  [^b]: B\n  [^a]: A\n",

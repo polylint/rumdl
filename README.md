@@ -240,7 +240,7 @@ mise ls-remote rumdl
 mise install rumdl
 
 # Use a specific version for the project
-mise use rumdl@0.4.3
+mise use rumdl@0.5.0
 ```
 
 ### Using Nix (macOS/Linux)
@@ -295,14 +295,14 @@ Multi-arch images (amd64, arm64) are published to the GitHub Container Registry 
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:latest check .
 
 # Pin a specific version
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.3.0 check .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.5.0 check .
 ```
 
 The image runs as a non-root user by default, so it never writes root-owned files into your project.
 Passing `--user` runs rumdl as your own user, which lets the lint cache (`.rumdl_cache`) be written into the mounted project with your ownership; without it the cache is skipped gracefully.
 The image contains only the static rumdl binary, so there is no shell to enter; pass rumdl arguments directly.
 
-For environments that need a shell inside the image, such as GitLab CI job containers, an Alpine-based flavour is published as `ghcr.io/rvben/rumdl:alpine` (or pin `:<version>-alpine`).
+For environments that need a shell inside the image, such as GitLab CI job containers, use `ghcr.io/rvben/rumdl:alpine` or pin `ghcr.io/rvben/rumdl:0.5.0-alpine`.
 It has no rumdl entrypoint; invoke the binary by name:
 
 ```bash
@@ -472,7 +472,7 @@ Add the following to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.3
+    rev: v0.5.0
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
       - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
@@ -492,7 +492,7 @@ The hook split mirrors `ruff` + `ruff-format`: the linter hook reports by defaul
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.3
+    rev: v0.5.0
     hooks:
       - id: rumdl
         args: [--fix]  # Auto-fix violations in place
@@ -509,7 +509,7 @@ However, for pre-commit workflows where you want to include all files, even when
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.3
+    rev: v0.5.0
     hooks:
       - id: rumdl
         args: [--no-exclude]  # Disable all exclude patterns
@@ -563,7 +563,7 @@ call `rumdl` directly.
 ```yaml
 - uses: rvben/rumdl@v0
   with:
-    version: "0.1.71"
+    version: "0.5.0"
     path: docs/
 ```
 
@@ -696,15 +696,17 @@ Lint Markdown files and print warnings/errors (main subcommand)
 - `-w, --watch`: Run in watch mode by re-running whenever files change
 - `-d, --disable <rules>`: Disable specific rules (comma-separated)
 - `-e, --enable <rules>`: Enable only specific rules (comma-separated)
-- `--exclude <patterns>`: Exclude specific files or directories (comma-separated glob patterns)
+- `--exclude <patterns>` replaces configured exclusions with comma-separated glob patterns.
+- `--extend-exclude <patterns>` adds patterns to the configured exclusions or to `--exclude`.
 - `--include <patterns>`: Include only specific files or directories (comma-separated glob patterns)
 - `--respect-gitignore`: Respect .gitignore, .ignore and git exclude files when scanning directories (.markdownlintignore always applies; neither applies to explicitly named files)
-- `--no-exclude`: Disable all exclude patterns from config
+- `--no-exclude` disables both configured and command-line exclude patterns.
 - `-v, --verbose`: Show detailed output
 - `--profile`: Show profiling information
 - `--statistics`: Show rule violation statistics summary
 - `-q, --quiet`: Print diagnostics, but suppress summary lines
 - `--output-format <format>`: Output format for diagnostics
+- `--allow-code-block-tools`: Permit external code-block commands for this run (trusted projects only)
 - `--no-code-block-tools`: Skip configured code-block tools while checking the outer Markdown
 - `--only-code-block-tools`: Run configured code-block tools without checking the outer Markdown
 - `--stdin`: Read from stdin instead of files
@@ -738,11 +740,12 @@ Format Markdown files and apply fixes. Unlike `check --fix`, `fmt` keeps formatt
 All the same options as `check` are available (except `--fix` which is always enabled), including:
 
 - `--stdin`: Format content from stdin and output to stdout
+- `--allow-code-block-tools`: Permit external code-block commands for this run (trusted projects only)
 - `--no-code-block-tools`: Format the outer Markdown without running configured code-block tools
 - `--only-code-block-tools`: Format configured fenced blocks without formatting the outer Markdown
 - `-d, --disable <rules>`: Disable specific rules during formatting
 - `-e, --enable <rules>`: Format using only specific rules
-- `--exclude/--include`: Control which files to format
+- `--include`, `--exclude`, `--extend-exclude` and `--no-exclude` control which files to format.
 - `-q, --quiet`: Print diagnostics, but suppress summary lines
 - `-s, --silent`: Suppress diagnostics and summaries for pure formatter output
 
@@ -795,7 +798,7 @@ Show information about a rule or list all rules
 - `--list-categories`: List available rule categories and exit
 - `--category <name>`: Filter rules by category when listing
 - `--output-format <format>`: Emit structured output such as `json` or `json-lines`
-- `--explain`: Include full documentation in `json` and `json-lines` output
+- `--explain`: Include the Markdown page for a single rule or for each result in `json` and `json-lines` output
 
 #### `config [OPTIONS] [COMMAND]`
 
@@ -890,7 +893,7 @@ rumdl init --pyproject
 rumdl import .markdownlint.json
 
 # Convert markdownlint config to JSON format
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 
 # Preview conversion without writing file
 rumdl import --dry-run .markdownlint.json
@@ -903,6 +906,9 @@ rumdl rule
 
 # Query a specific config key
 rumdl config get global.exclude
+
+# Read the built-in line length as a JSON number
+rumdl config --defaults --output json get MD013.line-length
 
 # Show the path of the loaded configuration file
 rumdl config file
@@ -1097,7 +1103,7 @@ This means you can place a `.markdownlint.yaml` at your project root and run rum
 rumdl import .markdownlint.json
 
 # Convert to JSON format
-rumdl import --format json .markdownlint.yaml --output config.json
+rumdl import .markdownlint.yaml --output config.json
 
 # Preview conversion
 rumdl import --dry-run .markdownlint.json
@@ -1161,7 +1167,7 @@ names = ["rumdl", "Markdown", "GitHub"]
 [MD048]
 code-fence-style = "backtick"
 
-# Code block tools (optional)
+# External code block tools also require --allow-code-block-tools on the command line
 [code-block-tools]
 enabled = true
 normalize-language = "linguist"
@@ -1293,8 +1299,10 @@ code-blocks = true
 
 ### Non-Defaults Only (`rumdl config --no-defaults`)
 
-The `rumdl config --no-defaults` command shows only configuration values that differ from defaults, making it easy to see what you've customized. This is particularly useful when you want to see only
-your project-specific or user-specific overrides without the noise of default values.
+`rumdl config --no-defaults` shows explicitly configured settings. This includes
+values set to their built-in defaults, such as `flavor = "standard"`. Use
+`--output toml` or `--output json` to export those settings without the source
+annotations. The `code-block-tools` section is tracked and exported as a unit.
 
 **Example:**
 

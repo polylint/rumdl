@@ -198,6 +198,11 @@ impl MD033NoInlineHtml {
         }
     }
 
+    /// An explicit table allowlist takes precedence over container allowances.
+    pub fn table_uses_allowed_inside(&self) -> bool {
+        self.config.table_allowed_elements.is_none() && !self.allowed_inside.is_empty() && !self.is_disallowed_mode()
+    }
+
     /// Extract the lowercase tag name from a raw tag string like `<br/>` or
     /// `</div >`. Strips angle brackets, leading slash, and stops at the first
     /// whitespace, `>`, or `/`. Returns an empty string if no name is present.
@@ -1667,6 +1672,13 @@ impl MD033NoInlineHtml {
         opening_tag: &str,
         tag_byte_start: usize,
     ) -> Option<(std::ops::Range<usize>, String)> {
+        // A visible MkDocs backslash before the opening tag could
+        // escape the replacement emphasis marker or link bracket.
+        if ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+            && crate::utils::header_id_utils::is_backslash_escaped(ctx.content, tag_byte_start)
+        {
+            return None;
+        }
         let fix = self.calculate_fix_candidate(ctx, index, opening_tag, tag_byte_start)?;
         // The raw closing-tag index also sees tags inside comments.
         if ctx.is_in_obsidian_comment(fix.0.end.saturating_sub(1)) {
@@ -1891,6 +1903,7 @@ impl Rule for MD033NoInlineHtml {
         let html_tags = ctx.html_tags();
 
         // Disallowed-only mode is a denylist, which the allowlists take no part in.
+        let table_uses_allowed_inside = self.table_uses_allowed_inside();
         let allowed_inside = AllowedInsideIndex::new(if self.is_disallowed_mode() {
             Vec::new()
         } else {
@@ -1978,8 +1991,7 @@ impl Rule for MD033NoInlineHtml {
             } else if ctx.is_in_table_block(line_num) {
                 // An explicit table allowlist is the whole answer for a table cell,
                 // so it decides there instead of the surrounding element.
-                let inside_allowed_element =
-                    self.config.table_allowed_elements.is_none() && allowed_inside.contains(tag_byte_start);
+                let inside_allowed_element = table_uses_allowed_inside && allowed_inside.contains(tag_byte_start);
                 if self.is_tag_allowed_in_table(tag, ctx.flavor) || inside_allowed_element {
                     continue;
                 }
@@ -2234,6 +2246,24 @@ mod tests {
         // Only reports opening tags, not closing tags
         assert_eq!(result.len(), 1); // Only <div>, not </div>
         assert!(result[0].message.starts_with("Inline HTML found: <div>"));
+    }
+
+    #[test]
+    fn backslashes_do_not_hide_mkdocs_html_or_escape_a_fix() {
+        let rule = MD033NoInlineHtml::with_fix(true);
+        for content in [r"a \<b>text</b>", r#"a \<a href="x">text</a>"#, r"a \<br> text"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{content}");
+            assert_eq!(warnings[0].column, 4, "{content}");
+            assert!(warnings[0].fix.is_none(), "{content}");
+        }
+        let ctx = LintContext::new(r"a \\<b>text</b>", crate::config::MarkdownFlavor::MkDocs, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].fix.is_some());
+        let ctx = LintContext::new(r"a `\<b>text</b>`", crate::config::MarkdownFlavor::MkDocs, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
     }
 
     #[test]

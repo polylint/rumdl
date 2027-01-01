@@ -43,6 +43,13 @@ impl Default for MD001Config {
 
 impl RuleConfig for MD001Config {
     const RULE_NAME: &'static str = "MD001";
+
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        self.front_matter_title_pattern
+            .iter()
+            .map(|pattern| ("front-matter-title-pattern", pattern.as_str()))
+            .collect()
+    }
 }
 
 /// Rule MD001: Heading levels should only increment by one level at a time
@@ -153,34 +160,24 @@ impl MD001HeadingIncrement {
         }
     }
 
-    /// Create a new instance with a custom pattern for matching title fields
+    /// Create a new instance with a custom pattern for matching title fields. One that
+    /// does not compile is ignored.
     pub fn with_pattern(front_matter_title: bool, pattern: Option<String>) -> Self {
-        Self::with_pattern_from(front_matter_title, pattern, false)
-    }
-
-    /// [`Self::with_pattern`], told whether a message about the pattern may quote it.
-    /// See [`crate::rule_config_serde::compile_config_regex`].
-    fn with_pattern_from(front_matter_title: bool, pattern: Option<String>, values_withheld: bool) -> Self {
-        let front_matter_title_pattern = pattern.and_then(|p| {
-            crate::rule_config_serde::compile_config_regex(&p, "MD001", "front-matter-title-pattern", values_withheld)
-        });
-
         Self {
             exdoc_headings: false,
             front_matter_title,
-            front_matter_title_pattern,
+            front_matter_title_pattern: pattern.and_then(|p| Regex::new(&p).ok()),
         }
     }
 
     /// An empty pattern is read as "no pattern": compiled, it would match every line
     /// and turn any front matter at all into an implicit level-1 heading.
-    fn from_config_struct(config: MD001Config, values_withheld: bool) -> Self {
+    fn from_config_struct(config: MD001Config) -> Self {
         Self {
             exdoc_headings: config.exdoc_headings,
-            ..Self::with_pattern_from(
+            ..Self::with_pattern(
                 config.front_matter_title,
                 config.front_matter_title_pattern.filter(|p| !p.is_empty()),
-                values_withheld,
             )
         }
     }
@@ -263,9 +260,15 @@ impl Rule for MD001HeadingIncrement {
 
         let mut enclosing = Vec::new();
         let mut exdoc = self.exdoc_headings.then(|| exdoc::Headings::parse(ctx));
+        let mut unlisted = ctx.highlight_neighbors().headings.iter().peekable();
         for valid_heading in ctx.headings() {
             let heading = valid_heading.heading;
             let line_info = valid_heading.line_info;
+            // A heading that shares its line with code is left as written, so the next
+            // one follows the level it has.
+            while let Some(&(_, level)) = unlisted.next_if(|&&(start, _)| start < line_info.byte_offset) {
+                prev_level = Some(level);
+            }
             let marker_idx = valid_heading.line_num - 1
                 + usize::from(matches!(
                     heading.style,
@@ -390,10 +393,7 @@ impl Rule for MD001HeadingIncrement {
         Self: Sized,
     {
         let rule_config = crate::rule_config_serde::load_rule_config::<MD001Config>(config);
-        Box::new(Self::from_config_struct(
-            rule_config,
-            config.withheld_rule_values.contains("MD001"),
-        ))
+        Box::new(Self::from_config_struct(rule_config))
     }
 
     crate::impl_rule_config_sections!(MD001Config);
@@ -403,6 +403,19 @@ impl Rule for MD001HeadingIncrement {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    /// Such a heading is fixed itself, so the next one follows the level it gets.
+    #[test]
+    fn test_a_heading_that_opens_a_highlight_shortcode_counts_once() {
+        let content = "# T\n\n#### A {{< highlight c >}}\none\n{{< /highlight >}}\n\n##### B\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = MD001HeadingIncrement::default().check(&ctx).unwrap();
+        let fixes: Vec<_> = warnings
+            .iter()
+            .map(|warning| (warning.line, warning.fix.as_ref().unwrap().replacement.as_str()))
+            .collect();
+        assert_eq!(fixes, [(3, "##"), (7, "###")]);
+    }
 
     #[test]
     fn test_basic_functionality() {

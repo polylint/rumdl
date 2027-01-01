@@ -324,13 +324,14 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn spawn(script: &str) -> Child {
-        Command::new("sh")
+        let mut command = Command::new("sh");
+        command
             .args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("sh should spawn")
+            .stderr(Stdio::null());
+        let state = crate::code_block_tools::run_state::RunState::with_external_tools();
+        crate::code_block_tools::spawn::spawn(state.permission().unwrap(), &mut command).expect("sh should spawn")
     }
 
     #[test]

@@ -27,8 +27,12 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--config <PATH>`            | Path to configuration file                                |
 | `--disable <RULES>`          | Disable specific rules (e.g., `MD013,MD033`), or `all`    |
 | `--enable <RULES>`           | Enable only specific rules                                |
-| `--exclude <PATTERNS>`       | Exclude files matching patterns                           |
+| `--extend-enable <RULES>`    | Enable rules in addition to the configured ones           |
+| `--extend-disable <RULES>`   | Disable rules in addition to the configured ones          |
+| `--exclude <PATTERNS>`       | Replace the configured exclude patterns                   |
+| `--extend-exclude <GLOBS>`   | Add to the configured exclusions or to `--exclude`        |
 | `--include <PATTERNS>`       | Include only files matching patterns                      |
+| `--allow-code-block-tools`   | Allow external commands from all loaded configurations    |
 | `--no-code-block-tools`      | Skip configured tools; keep checking the outer Markdown   |
 | `--only-code-block-tools`    | Run configured tools; skip the outer Markdown             |
 | `--stdin-batch`              | Read NUL-delimited path/content pairs from stdin          |
@@ -38,7 +42,7 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--verbose`                  | Show detailed output                                      |
 | `--quiet`                    | Print diagnostics, but suppress summaries                 |
 | `--silent`                   | Suppress diagnostics and summaries                        |
-| `--no-exclude`               | Disable exclude patterns defined in config                |
+| `--no-exclude`               | Disable configured and command-line exclude patterns      |
 | `--stderr`                   | Write diagnostics to stderr instead of stdout             |
 | `--deny-config-warnings`     | Treat configuration warnings as errors (exit code 2)      |
 
@@ -233,20 +237,21 @@ document is checked and formatted like any other.
 
 **Options:**
 
-| Option                    | Description                                                 |
-| ------------------------- | ----------------------------------------------------------- |
-| `--config <PATH>`         | Path to configuration file                                  |
-| `--diff`                  | Show a diff of what would change instead of rewriting files |
-| `--check`                 | Exit 1 if formatting changes would be needed                |
-| `--stdin`                 | Read from stdin                                             |
-| `--stdin-filename <NAME>` | The file stdin holds, for diagnostics and per-file config   |
-| `--no-code-block-tools`   | Skip configured tools; format the outer Markdown            |
-| `--only-code-block-tools` | Format configured fenced blocks only                        |
-| `--output-format <FMT>`   | Output format for any remaining diagnostics                 |
-| `--watch`                 | Re-run formatting when files change                         |
-| `--quiet`                 | Print diagnostics, but suppress summaries                   |
-| `--silent`                | Suppress diagnostics and summaries                          |
-| `--deny-config-warnings`  | Treat configuration warnings as errors (exit code 2)        |
+| Option                     | Description                                                 |
+| -------------------------- | ----------------------------------------------------------- |
+| `--config <PATH>`          | Path to configuration file                                  |
+| `--diff`                   | Show a diff of what would change instead of rewriting files |
+| `--check`                  | Exit 1 if formatting changes would be needed                |
+| `--stdin`                  | Read from stdin                                             |
+| `--stdin-filename <NAME>`  | The file stdin holds, for diagnostics and per-file config   |
+| `--allow-code-block-tools` | Allow external commands from all loaded configurations      |
+| `--no-code-block-tools`    | Skip configured tools; format the outer Markdown            |
+| `--only-code-block-tools`  | Format configured fenced blocks only                        |
+| `--output-format <FMT>`    | Output format for any remaining diagnostics                 |
+| `--watch`                  | Re-run formatting when files change                         |
+| `--quiet`                  | Print diagnostics, but suppress summaries                   |
+| `--silent`                 | Suppress diagnostics and summaries                          |
+| `--deny-config-warnings`   | Treat configuration warnings as errors (exit code 2)        |
 
 Use `--silent` whenever stdout should contain only formatted Markdown. Plain `rumdl fmt -` may also emit remaining diagnostics.
 
@@ -290,25 +295,46 @@ rumdl import .markdownlint.json      # Import from markdownlint config
 rumdl import .markdownlint.jsonc     # JSONC comments are supported
 rumdl import .markdownlint.yaml      # YAML also works
 rumdl import --dry-run .markdownlint.json
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 ```
+
+A setting that cannot be converted is left out and reported as a `[config warning]`
+on stderr. That includes `ignores` in a markdownlint-cli2 file: add an
+[`exclude`](../global-settings.md#exclude) list for those files.
+
+rumdl does not look for a JSON file by itself. Name it with
+`--config rumdl-config.json`, or import to `.rumdl.toml` instead.
 
 **Options:**
 
-| Option            | Description                               |
-| ----------------- | ----------------------------------------- |
-| `--dry-run`       | Show the converted config without writing |
-| `--format <FMT>`  | Output format: `toml` or `json`           |
-| `--output <PATH>` | Output file path (default: `.rumdl.toml`) |
+| Option            | Description                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| `--dry-run`       | Show the converted config without writing                                               |
+| `--format <FMT>`  | Output format: `toml` or `json` (default: the one that rumdl reads the output file as)  |
+| `--output <PATH>` | Output file path (default: `.rumdl.toml`, or `rumdl-config.json` with `--format json`)  |
+
+The name of the output file decides its format: JSON for `.json` and `.jsonc`, and TOML
+for anything else. An import stops with an error when rumdl could not read the file
+back. That is so for a `--format` that contradicts the name, for `.yaml` and `.yml`
+files, and for the names that markdownlint uses.
 
 ### `rule [<RULE>]`
 
-Show rule documentation.
+List rules or show details for one rule. With `--explain`, a single rule's
+text output includes its full Markdown page. In `json` and `json-lines`
+output, each result gets an `explanation` field containing that Markdown.
+The pages ship with the CLI and work offline in any directory.
+
+Both `rule` and `explain` accept a rule ID (`MD007`), its three digits
+(`007`), or a registered alias (`ul-indent`). If `--category` or `--fixable`
+excludes a requested rule, `rule` explains the mismatch on stderr and exits
+with status 2.
 
 ```bash
 rumdl rule                       # List all rules
 rumdl rule MD013                 # Show details for specific rule
 rumdl rule line-length           # Use rule alias
+rumdl rule MD007 --explain       # Include the Markdown page
 rumdl rule --list-categories     # Discover rule categories
 rumdl rule MD013 --output-format json
 rumdl rule MD013 --output-format json --explain
@@ -322,7 +348,17 @@ rumdl rule MD013 --output-format json --explain
 | `--category <NAME>`     | Filter listed rules by category                  |
 | `--fixable`             | Show only fixable rules                          |
 | `--output-format <FMT>` | Structured output such as `json` or `json-lines` |
-| `--explain`             | Include full documentation in JSON-based output  |
+| `--explain`             | Include the full rule documentation              |
+
+### `explain <RULE>`
+
+Read a rule's documentation in the terminal, with formatted headings,
+examples, and default configuration when available.
+
+```bash
+rumdl explain MD007
+rumdl explain ul-indent
+```
 
 ### `config [OPTIONS]`
 
@@ -331,8 +367,76 @@ Show effective configuration.
 ```bash
 rumdl config                     # Show merged configuration
 rumdl config --defaults          # Show default values only
-rumdl config --no-defaults       # Show non-default values only
+rumdl config --no-defaults       # Show explicitly configured settings
+rumdl config --output json get global
+rumdl config --defaults --output json get MD013.line-length
+rumdl config --no-defaults --output toml
 ```
+
+`config get` accepts a section or a single key. Put output and default options
+before `get`. JSON returns an object for a section and the value itself for a
+key. An unset option is `null`.
+
+Use `rumdl config --output toml get MD007` to copy a section into a config
+file. The table contains only explicit settings, so omitted options keep
+following the list context, Markdown flavor or other rules. With `--defaults`
+the table contains the rule's published defaults. Asking for a single key
+returns its effective value, which pins that setting if you copy it.
+TOML reports an error when the requested key has no single value.
+
+For example, without an explicit `MD007.style`, the expected indentation
+can depend on the parent list. In that case `config get MD007.style`
+explains the dependency and JSON returns `null` with a note on stderr.
+MkDocs sets a minimum indent of four spaces. Other flavors can require a
+specific style. For example, Markdown with Gherkin requires ATX headings.
+
+When MD033 allows HTML inside specific containers, an omitted
+`table-allowed-elements` can depend on the surrounding HTML. In that case
+JSON returns `null`. Setting an explicit list, even `[]`, overrides
+`allowed-inside` in table cells.
+
+Heading and code-block limits inherit the line length unless configured
+separately. Setting the main line length to zero disables both checks even
+when they have their own limits. For `MD060.max-width`,
+zero requests inheritance from MD013. When there is no table width limit,
+JSON returns `null` with an explanation on stderr. The same applies when
+MD077 needs the list item's position to calculate the indentation or MD060
+detects the padding from the table style.
+
+If a rule cannot parse its settings and falls back to defaults, a query for
+its effective settings reports the error. This also applies to queries
+that inherit an invalid setting. An explicit positive `MD060.max-width`
+remains available if MD013 settings are invalid. Use `--no-defaults` to
+inspect the original values. Use `--output toml` for TOML dates, times,
+datetimes and non-finite numbers such as `nan` or `inf`. JSON output rejects
+these types. A quoted date remains a string.
+
+Invalid regular expressions, fence language aliases, custom language names
+and link boundaries are errors when you query the affected option or its
+section. Linting ignores invalid entries. You can still query
+independently applied settings such as `severity` and `enabled`. For rules
+that parse each option separately, the query reports which options fall
+back to their defaults.
+
+Querying an unknown key directly is an error in every format. Exporting an
+explicit rule section preserves unrecognized options and warns about them.
+
+`config get MD012.enabled` reports the explicit per-rule setting, which is
+unset unless configured. Use `--defaults` to check the built-in activation.
+When a per-rule setting changes a global rule list, `config get global`
+labels that list as derived from global and per-rule settings.
+
+With `disable = ["all"]`, only rules selected by the global `enable` list
+can run. The effective `extend-disable` list can still exclude them.
+Setting `MD012.enabled = true` alone adds MD012 to `extend-enable`, which
+has no effect under `disable = ["all"]`.
+
+`--defaults` ignores config files and inline overrides. `--no-defaults`
+selects settings with an explicit source, including empty lists. For example,
+`config get MD013.line-length` includes a value inherited from `global`, while
+`config --no-defaults get MD013` shows only settings written for MD013. A configured
+`code-block-tools` section is exported as a unit. The order of
+`per-file-flavor` patterns is preserved because the first match wins.
 
 To copy the defaults into a configuration file, use `rumdl config --defaults
 --output toml`. The output omits `enable` so rumdl uses its default rule set.
@@ -454,16 +558,28 @@ rumdl check --disable MD013,MD033 .
 # Enable only specific rules
 rumdl check --enable MD001,MD003 .
 
+# Run an opt-in rule in addition to the configured rules
+rumdl check --extend-enable MD060 .
+
 # Disable every rule; an --enable list still survives
 rumdl check --disable all .
 ```
 
+`--enable` replaces the config file's whole rule selection. Without it,
+`--disable`, `--extend-enable` and `--extend-disable` add to the config file's lists. See
+[Config precedence and merging](../global-settings.md#config-precedence-and-merging).
+
 ### Code block tools
 
 [Code block tools](../code-block-tools.md) run external linters and formatters
-over fenced code blocks. They are configured separately from the Markdown rules,
-so either side can be run without the other while the rest of the configuration
-keeps applying:
+over fenced code blocks. These commands require `--allow-code-block-tools`, even
+with `--only-code-block-tools` or an explicit configuration file. Without
+permission a file run that requests them exits 2. Use the flag only if you
+trust every project in the run, including nested configurations. A watch run
+approves the original documents and their tool settings only. Review changes
+and restart to approve new documents or settings. The [language server](../lsp.md)
+requires an absolute folder after each `--allow-code-block-tools` flag.
+The in-process Markdown checker needs no permission.
 
 ```bash
 # Markdown rules only, configured tools skipped
@@ -471,8 +587,8 @@ rumdl check --no-code-block-tools .
 rumdl fmt --no-code-block-tools .
 
 # Configured tools only, outer Markdown left alone
-rumdl check --only-code-block-tools .
-rumdl fmt --only-code-block-tools .
+rumdl check --allow-code-block-tools --only-code-block-tools .
+rumdl fmt --allow-code-block-tools --only-code-block-tools .
 ```
 
 Reach for `--only-code-block-tools` rather than `--disable all` here. The latter
@@ -518,8 +634,16 @@ what is and is not checked.
 
 ### File Filtering
 
+For both `check` and `fmt`, use `--extend-exclude` to skip extra files for one run.
+It accepts the same comma-separated globs as `--exclude`. If you supply both flags,
+`--exclude` replaces the configured list first, regardless of flag order.
+`--no-exclude` disables both lists.
+
 ```bash
-# Exclude directories
+# Keep the project's exclusions and skip generated docs too
+rumdl fmt --extend-exclude "docs/generated,*.tmp.md" .
+
+# Replace the project's exclusions
 rumdl check --exclude "node_modules,dist" .
 
 # Include only specific patterns
@@ -589,21 +713,25 @@ machine-readable format.
 | `azure`  | Azure Pipelines logging commands                   |
 | `pylint` | Pylint-compatible format                           |
 
+In `full` output, the location counts Unicode characters. The underline uses
+display widths and the source excerpt expands tabs to four-column stops. A
+finding spanning several lines is underlined to the end of its first line.
+
 **Example: `full` format output:**
 
 ```text
-MD013 Line length 95 exceeds 80 characters
- --> README.md:42:81
+MD034 URL without angle brackets or link formatting: 'https://example.com' [*]
+ --> README.md:3:4
    |
-42 | This is a long line that exceeds the configured maximum line length ...
-   |                                                                     ^^^
+ 3 | 参考 https://example.com
+   |      ^^^^^^^^^^^^^^^^^^^
    |
 ```
 
 **Example: `text` format output (default):**
 
 ```text
-README.md:42:81: [MD013] Line length 95 exceeds 80 characters
+README.md:3:4: [MD034] URL without angle brackets or link formatting: 'https://example.com' [*]
 ```
 
 ## Preflight formatting

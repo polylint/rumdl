@@ -76,9 +76,28 @@ fn needs_fence_conversion(fence_char: char, target_style: CodeFenceStyle) -> boo
         || (fence_char == '~' && target_style == CodeFenceStyle::Backtick)
 }
 
-/// The native parser already knows where a list-contained fenced block ends.
-/// Source indentation can exceed three spaces after a list prefix is restored.
-fn native_list_fence_end(ctx: &crate::lint_context::LintContext, line: usize, marker_start: usize) -> Option<usize> {
+/// A list item or the document can end a block without a closing fence.
+#[derive(Clone, Copy)]
+struct ListFenceEnd {
+    line: usize,
+    closed: bool,
+}
+
+impl ListFenceEnd {
+    fn closer_on(self, index: usize, line: &str) -> Option<FenceMarker<'_>> {
+        if !self.closed || index != self.line {
+            return None;
+        }
+        // The list prefix can put a real closer past the third source column.
+        parse_container_fence_marker(line)
+    }
+}
+
+fn native_list_fence_end(
+    ctx: &crate::lint_context::LintContext,
+    line: usize,
+    marker_start: usize,
+) -> Option<ListFenceEnd> {
     let info = ctx.lines.get(line)?;
     if !info.in_list_block {
         return None;
@@ -89,9 +108,13 @@ fn native_list_fence_end(ctx: &crate::lint_context::LintContext, line: usize, ma
     if block.start != start || !block.is_fenced {
         return None;
     }
-    ctx.line_offsets
-        .partition_point(|&offset| offset < block.end)
-        .checked_sub(1)
+    Some(ListFenceEnd {
+        line: ctx
+            .line_offsets
+            .partition_point(|&offset| offset < block.end)
+            .checked_sub(1)?,
+        closed: block.closed,
+    })
 }
 
 /// Only use this for known container content, never for standalone indented code.
@@ -99,6 +122,32 @@ fn parse_container_fence_marker(line: &str) -> Option<FenceMarker<'_>> {
     let content = line.trim_start_matches([' ', '\t']);
     let mut marker = parse_fence_marker(content)?;
     marker.fence_start += line.len() - content.len();
+    Some(marker)
+}
+
+/// Parse an opening fence that follows a list marker on the same line, as in `1. ~~~sh`.
+///
+/// Without it the closing fence of such a block is taken for an opening one. A block quote
+/// inside the list item is left alone, like the fences of any other block quote.
+fn parse_list_item_fence_marker<'a>(
+    ctx: &crate::lint_context::LintContext,
+    line_num: usize,
+    line: &'a str,
+) -> Option<FenceMarker<'a>> {
+    let info = ctx.lines.get(line_num)?;
+    if !info.in_list_block {
+        return None;
+    }
+    let index = ctx
+        .code_block_details
+        .partition_point(|block| block.start < info.byte_offset);
+    let block = ctx.code_block_details.get(index)?;
+    let start = block.start - info.byte_offset;
+    if !block.is_fenced || line.get(..start)?.contains('>') {
+        return None;
+    }
+    let mut marker = parse_fence_marker(line.get(start..)?)?;
+    marker.fence_start += start;
     Some(marker)
 }
 
@@ -115,6 +164,11 @@ pub struct MD048CodeFenceStyle {
 }
 
 impl MD048CodeFenceStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: MarkdownFlavor) -> Option<CodeFenceStyle> {
+        (flavor == MarkdownFlavor::MDG).then_some(CodeFenceStyle::Backtick)
+    }
+
     pub fn new(style: CodeFenceStyle) -> Self {
         Self {
             config: MD048Config { style },
@@ -137,9 +191,9 @@ impl MD048CodeFenceStyle {
     /// `consistent` resolves to backtick rather than to whichever marker
     /// happens to be more common, and an explicit `tilde` is not adopted.
     fn effective_target_style(&self, ctx: &crate::lint_context::LintContext) -> CodeFenceStyle {
-        if ctx.flavor == MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return CodeFenceStyle::Backtick;
+            return style;
         }
 
         match self.config.style {
@@ -175,21 +229,22 @@ impl MD048CodeFenceStyle {
         let mut in_code_block = false;
         let mut opening_fence_char = '`';
         let mut opening_fence_len = 0usize;
-        let mut list_fence_end = None;
+        let mut list_fence_end: Option<ListFenceEnd> = None;
 
+        let lines = ctx.parser_lines();
         for filtered_line in ctx.filtered_lines().skip_front_matter() {
             let i = filtered_line.line_num - 1;
             if ambiguity_limit.is_some_and(|limit| ctx.lines[i].byte_offset >= limit) {
                 break;
             }
-            let line = filtered_line.content;
-            if list_fence_end.is_some_and(|end| i > end) {
+            let line = lines[filtered_line.line_num - 1];
+            if list_fence_end.is_some_and(|end| i > end.line) {
                 in_code_block = false;
                 list_fence_end = None;
             }
             // Skip lines inside Azure DevOps colon code fences — they are
             // opaque content and must not influence backtick/tilde style detection.
-            if ctx.flavor.supports_colon_code_fences() && ctx.lines.get(i).is_some_and(|li| li.in_code_block) {
+            if ctx.is_in_colon_fence(ctx.lines[i].byte_offset) {
                 continue;
             }
 
@@ -199,10 +254,12 @@ impl MD048CodeFenceStyle {
                 continue;
             }
 
-            let marker = if in_code_block && list_fence_end == Some(i) {
-                parse_container_fence_marker(line)
-            } else {
+            let marker = if let Some(end) = list_fence_end {
+                end.closer_on(i, line)
+            } else if in_code_block {
                 parse_fence_marker(line)
+            } else {
+                parse_fence_marker(line).or_else(|| parse_list_item_fence_marker(ctx, i, line))
             };
             let Some(marker) = marker else {
                 continue;
@@ -277,15 +334,19 @@ fn max_inner_fence_length_of_char(
     opening_fence_len: usize,
     opening_char: char,
     target_char: char,
-    list_fence_end: Option<usize>,
+    list_fence_end: Option<ListFenceEnd>,
 ) -> usize {
+    // The parser already distinguishes same-style literal text from the closer.
+    if list_fence_end.is_some() && target_char == opening_char {
+        return 0;
+    }
     let mut max_len = 0usize;
 
     for (index, line) in lines.iter().enumerate().skip(opening_line + 1) {
-        if list_fence_end.is_some_and(|end| index > end) {
+        if list_fence_end.is_some_and(|end| index > end.line || (index == end.line && end.closed)) {
             break;
         }
-        let marker = if list_fence_end.is_some() && target_char != opening_char {
+        let marker = if list_fence_end.is_some() {
             parse_container_fence_marker(line)
         } else {
             parse_fence_marker(line)
@@ -295,7 +356,7 @@ fn max_inner_fence_length_of_char(
         };
 
         // Stop at the closing fence of the outer block.
-        if list_fence_end.is_none_or(|end| index == end) && is_closing_fence(marker, opening_char, opening_fence_len) {
+        if list_fence_end.is_none() && is_closing_fence(marker, opening_char, opening_fence_len) {
             break;
         }
 
@@ -332,7 +393,7 @@ impl Rule for MD048CodeFenceStyle {
 
         let target_style = self.effective_target_style(ctx);
 
-        let lines = ctx.raw_lines();
+        let lines = ctx.parser_lines();
         let mut in_code_block = false;
         let mut code_block_fence_char = '`';
         let mut code_block_fence_len = 0usize;
@@ -354,20 +415,20 @@ impl Rule for MD048CodeFenceStyle {
         // fix of either warning alone, as an editor quick fix does. Each fix
         // therefore also carries the edit of the other fence.
         let mut opening_warning = None;
-        let mut list_fence_end = None;
+        let mut list_fence_end: Option<ListFenceEnd> = None;
 
         for filtered_line in ctx.filtered_lines().skip_front_matter() {
             let line_num = filtered_line.line_num - 1;
             if ambiguity_limit.is_some_and(|limit| ctx.lines[line_num].byte_offset >= limit) {
                 break;
             }
-            let line = filtered_line.content;
-            if list_fence_end.is_some_and(|end| line_num > end) {
+            let line = lines[filtered_line.line_num - 1];
+            if list_fence_end.is_some_and(|end| line_num > end.line) {
                 in_code_block = false;
                 list_fence_end = None;
             }
             // Skip lines inside Azure DevOps colon code fences.
-            if ctx.flavor.supports_colon_code_fences() && ctx.lines.get(line_num).is_some_and(|li| li.in_code_block) {
+            if ctx.is_in_colon_fence(ctx.lines[line_num].byte_offset) {
                 continue;
             }
 
@@ -376,10 +437,12 @@ impl Rule for MD048CodeFenceStyle {
                 continue;
             }
 
-            let marker = if in_code_block && list_fence_end == Some(line_num) {
-                parse_container_fence_marker(line)
-            } else {
+            let marker = if let Some(end) = list_fence_end {
+                end.closer_on(line_num, line)
+            } else if in_code_block {
                 parse_fence_marker(line)
+            } else {
+                parse_fence_marker(line).or_else(|| parse_list_item_fence_marker(ctx, line_num, line))
             };
             let Some(marker) = marker else {
                 continue;
@@ -404,6 +467,10 @@ impl Rule for MD048CodeFenceStyle {
             }
             let fence_char = marker.fence_char;
             let fence_len = marker.fence_len;
+            // The fence is found in what the parser reads, and rewritten in what the
+            // document says at the same offsets.
+            let line = ctx.lines[line_num].content(ctx.content);
+            let rest = &line[marker.fence_start + fence_len..];
 
             if !in_code_block {
                 in_code_block = true;
@@ -413,7 +480,7 @@ impl Rule for MD048CodeFenceStyle {
                 list_fence_end = native_list_fence_end(ctx, line_num, marker.fence_start);
                 // A backtick fence cannot contain any backtick in its info string.
                 let can_convert_block =
-                    !(fence_char == '~' && target_style == CodeFenceStyle::Backtick && marker.rest.contains('`'));
+                    !(fence_char == '~' && target_style == CodeFenceStyle::Backtick && rest.contains('`'));
                 let reported_before = warnings.len();
 
                 let needs_conversion = needs_fence_conversion(fence_char, target_style);
@@ -428,9 +495,8 @@ impl Rule for MD048CodeFenceStyle {
                     // Compute how many target_char characters the converted fence needs.
                     // Must be strictly greater than any inner bare fence of the target style.
                     let prefix = &line[..marker.fence_start];
-                    let info = marker.rest;
                     let max_inner = max_inner_fence_length_of_char(
-                        lines,
+                        &lines,
                         line_num,
                         fence_len,
                         fence_char,
@@ -440,7 +506,12 @@ impl Rule for MD048CodeFenceStyle {
                     converted_fence_len = fence_len.max(max_inner + 1);
                     needs_lengthening = false;
 
-                    let replacement = format!("{prefix}{}{info}", target_char.to_string().repeat(converted_fence_len));
+                    // A leading tilde in the info string must not lengthen the new opener.
+                    let separator = if rest.starts_with(target_char) { " " } else { "" };
+                    let replacement = format!(
+                        "{prefix}{}{separator}{rest}",
+                        target_char.to_string().repeat(converted_fence_len)
+                    );
 
                     let fence_start = marker.fence_start;
                     let fence_end = fence_start + fence_len;
@@ -477,9 +548,8 @@ impl Rule for MD048CodeFenceStyle {
                     // length, the outer fence cannot be distinguished from an inner
                     // closing fence and must be made longer.
                     let prefix = &line[..marker.fence_start];
-                    let info = marker.rest;
                     let max_inner = max_inner_fence_length_of_char(
-                        lines,
+                        &lines,
                         line_num,
                         fence_len,
                         fence_char,
@@ -491,7 +561,7 @@ impl Rule for MD048CodeFenceStyle {
                         needs_lengthening = true;
 
                         let replacement =
-                            format!("{prefix}{}{info}", fence_char.to_string().repeat(converted_fence_len));
+                            format!("{prefix}{}{rest}", fence_char.to_string().repeat(converted_fence_len));
 
                         let fence_start = marker.fence_start;
                         let fence_end = fence_start + fence_len;
@@ -544,7 +614,7 @@ impl Rule for MD048CodeFenceStyle {
                         let replacement = format!(
                             "{prefix}{}{}",
                             target_char.to_string().repeat(converted_fence_len),
-                            marker.rest
+                            rest
                         );
 
                         let fence_start = marker.fence_start;
@@ -1599,6 +1669,11 @@ mod paired_fix_tests {
                 "~~~text\ncode\n~~~\n\nAfter.\n",
             ),
             (
+                CodeFenceStyle::Tilde,
+                "- ```~js\n  a\n  ```\n  After.\n",
+                "- ~~~ ~js\n  a\n  ~~~\n  After.\n",
+            ),
+            (
                 CodeFenceStyle::Backtick,
                 "~~~markdown\n```rust\ncode\n```\n~~~\n\nAfter.\n",
                 "````markdown\n```rust\ncode\n```\n````\n\nAfter.\n",
@@ -1641,6 +1716,70 @@ mod paired_fix_tests {
                 // Applied together, the repeated edits collapse.
                 assert_eq!(rule.fix(&ctx).unwrap(), expected);
             }
+        }
+    }
+
+    /// The opening fence can share its line with a list marker. Missing it made the closing
+    /// fence look like an opening one, which was then converted alone.
+    #[test]
+    fn md048_opening_fence_after_a_list_marker() {
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Backtick);
+        for (source, expected) in [
+            (
+                "1. ~~~sh\n   make\n   ~~~\n2. two\n",
+                "1. ```sh\n   make\n   ```\n2. two\n",
+            ),
+            ("- - ~~~\n    a\n    ~~~\n", "- - ```\n    a\n    ```\n"),
+            ("- ~~~\n  ```\n  ~~~\n", "- ````\n  ```\n  ````\n"),
+            // What looks like a fence is the content of the block.
+            (
+                "- ```md\n  ~~~\n  a\n  ~~~\n  ```\n",
+                "- ```md\n  ~~~\n  a\n  ~~~\n  ```\n",
+            ),
+            ("- > ~~~\n  > a\n  > ~~~\n", "- > ~~~\n  > a\n  > ~~~\n"),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source:?}");
+        }
+
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Consistent);
+        let source = "- ~~~\n  a\n  ~~~\n- ~~~\n  b\n  ~~~\n\n```\nc\n```\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        assert_eq!(
+            rule.check(&ctx).unwrap().iter().map(|w| w.line).collect::<Vec<_>>(),
+            [8, 10]
+        );
+    }
+
+    #[test]
+    fn md048_list_fences_pair_only_with_a_parsed_closer() {
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Backtick);
+        for (source, expected, reported) in [
+            // After the two list columns, three spaces allow a closer and four make it code.
+            ("- ~~~\n  a\n     ~~~\n", "- ```\n  a\n     ```\n", &[1, 3][..]),
+            ("- ~~~\n  a\n      ~~~\n", "- ```\n  a\n      ~~~\n", &[1]),
+            ("1. ~~~\n       ~~~\n2. next\n", "1. ```\n       ~~~\n2. next\n", &[1]),
+            ("- ~~~\n  ```\n", "- ````\n  ```\n", &[1]),
+            // A nonbreaking space after the marker is literal content.
+            (
+                "- ~~~\n  ~~~\u{a0}\n  a\n  ~~~\n",
+                "- ```\n  ~~~\u{a0}\n  a\n  ```\n",
+                &[1, 4],
+            ),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(
+                warnings.iter().map(|w| w.line).collect::<Vec<_>>(),
+                reported,
+                "{source:?}"
+            );
+            for warning in warnings {
+                assert_eq!(apply_warning_fixes(source, &[warning]).unwrap(), expected, "{source:?}");
+            }
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source:?}");
+            let fixed = LintContext::new(expected, MarkdownFlavor::Standard, None);
+            assert!(rule.check(&fixed).unwrap().is_empty(), "{expected:?}");
         }
     }
 

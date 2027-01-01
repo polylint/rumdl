@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn inline_preparation_is_lazy_and_bound_to_the_source_and_flavor() {
+    let text = String::from("<!-- rumdl-disable MD013 -->\n\n# Title\n");
+    let flavor = MarkdownFlavor::Standard;
+    let prepare = || {
+        let document = InlineDocument::new(&text, flavor);
+        document.structure();
+        document
+    };
+    assert!(
+        InlineDocument::new(&text, flavor)
+            .into_context(&text, flavor, None)
+            .is_none()
+    );
+    assert!(prepare().into_context(&text[1..], flavor, None).is_none());
+    assert!(prepare().into_context(&text, MarkdownFlavor::MkDocs, None).is_none());
+    let path = Path::new("docs/page.md");
+    let ctx = prepare().into_context(&text, flavor, Some(path)).unwrap();
+    assert_eq!(ctx.source_file(), Some(path));
+    assert!(ctx.inline_config().is_rule_disabled("MD013", 3));
+}
+
 mod secondary_parse_plan {
     use super::*;
 
@@ -3836,9 +3858,8 @@ fn test_html_tag_at_byte_zero() {
 // =========================================================================
 //
 // Per CommonMark §4.6, Type-1 HTML blocks open with <pre, <script, <style,
-// or <textarea and run until the matching end tag (or EOF). Blank lines do
-// not terminate these blocks. Type 6/7 blocks (e.g. <div>, <p>) terminate
-// at the first blank line.
+// or <textarea and run through the first end tag of any of these elements.
+// Blank lines end Type 6 and 7 blocks, such as <div> and <p>.
 
 #[test]
 fn test_html_block_pre_with_blank_line_marks_all_inner_lines() {
@@ -3973,6 +3994,86 @@ fn test_html_block_pre_ends_at_the_line_holding_its_end_tag() {
 }
 
 #[test]
+fn test_html_block_type_1_ends_at_uppercase_end_tag() {
+    // CommonMark's Type-1 end condition is case-insensitive, so an uppercase
+    // tag name must still close its block.
+    let content = "<PRE>\ninner\n</PRE>\ntext\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    for line in 1..=3 {
+        assert!(ctx.is_in_html_block(line), "line {line} should be in the html block");
+    }
+    assert!(!ctx.is_in_html_block(4), "uppercase </PRE> must end the Type-1 block");
+
+    let ctx = LintContext::new("<PRE>a</PRE>\ntext\n", MarkdownFlavor::Standard, None);
+    assert!(ctx.is_in_html_block(1));
+    assert!(
+        !ctx.is_in_html_block(2),
+        "uppercase </PRE> on the opening line must end the block"
+    );
+
+    for tag in ["SCRIPT", "STYLE", "TEXTAREA"] {
+        let content = format!("<{tag}>\ninner\n</{tag}>\ntext\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(4), "uppercase </{tag}> must end the Type-1 block");
+    }
+}
+
+#[test]
+fn a_slash_touching_the_tag_name_does_not_open_a_type_1_block() {
+    for opener in ["pre", "SCRIPT", "style", "Textarea"] {
+        let source = format!("<{opener}/>\n\n# Markdown\n");
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        assert!(ctx.heading_on_line(3).is_some(), "{source}");
+        let source = format!("<{opener} />\n\n# Raw text\n");
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        assert!(ctx.is_in_html_block(3), "{source}");
+    }
+}
+
+#[test]
+fn a_type_1_block_in_a_list_stops_at_the_end_of_the_item() {
+    for tag in ["pre", "SCRIPT", "style", "Textarea"] {
+        for prefix in ["- A\n\n    ", "- A\n  ", "10. A\n\n    "] {
+            let content = format!("{prefix}<{tag}>\n\n    # Inside\n\n# Outside\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let last = content.lines().count();
+            assert!(ctx.line_holds_html_block(last - 3), "{content}");
+            assert!(ctx.is_in_html_block(last - 2), "{content}");
+            assert!(!ctx.line_holds_html_block(last - 1), "{content}");
+            assert!(!ctx.is_in_html_block(last), "{content}");
+            assert!(ctx.heading_on_line(last).is_some(), "{content}");
+        }
+        let content = format!("  <{tag}>\n\n# Still HTML\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(ctx.is_in_html_block(3), "{content}");
+        assert!(ctx.heading_on_line(3).is_none(), "{content}");
+    }
+}
+
+#[test]
+fn any_type_1_end_tag_resumes_markdown_on_the_following_line() {
+    for opener in ["pre", "SCRIPT", "style", "Textarea"] {
+        for end in ["pRE", "sCrIpT", "StyLe", "textAREA"] {
+            for body in ["", "\ninner\n\n"] {
+                let content = format!("<{opener}>{body}abc</{end}>tail\n# Heading\n");
+                let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+                let heading = content.lines().count();
+                assert!(ctx.is_in_html_block(heading - 1), "{content}");
+                assert!(!ctx.is_in_html_block(heading), "{content}");
+                assert!(ctx.heading_on_line(heading).is_some(), "{content}");
+            }
+        }
+        for other in ["</div>", "</presto>", "</pre >", "</style", "</ſtyle>"] {
+            let content = format!("<{opener}>{other}\n\n# Still HTML\n</PRE>\n# Markdown\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert!(ctx.is_in_html_block(3), "{content}");
+            assert!(ctx.heading_on_line(3).is_none(), "{content}");
+            assert!(ctx.heading_on_line(5).is_some(), "{content}");
+        }
+    }
+}
+
+#[test]
 fn test_html_block_opened_by_a_closing_tag_runs_to_a_blank_line() {
     // A closing tag starts a block like an opening one, which ends at a blank line.
     let content = "Intro\n</div>\n# text\n\nAfter\n";
@@ -4008,10 +4109,22 @@ fn test_html_block_complete_tag_alone_on_a_line_opens_a_block() {
     assert!(!ctx.is_in_html_block(4));
     assert!(!ctx.is_in_html_block(6));
 
-    // A block opened after a list marker leaves the item's line to the list.
+    // A block opened after a list marker leaves the item's line to the list,
+    // and the lines below it are raw HTML.
     let ctx = LintContext::new("- <span>\n  text\n", MarkdownFlavor::Standard, None);
     assert!(!ctx.is_in_html_block(1));
     assert!(ctx.line_info(1).unwrap().list_item.is_some());
+    assert!(ctx.is_in_html_block(2));
+    for content in ["1. <div>\n   # gamma\n   </div>\n", "- <div>\n  - x\n  </div>\n"] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(1), "{content:?}");
+        assert!(ctx.line_info(1).unwrap().list_item.is_some(), "{content:?}");
+        assert!(ctx.is_in_html_block(2) && ctx.is_in_html_block(3), "{content:?}");
+        assert!(
+            ctx.lines[1].heading.is_none() && ctx.lines[1].list_item.is_none(),
+            "{content:?}"
+        );
+    }
 
     // MDX reads the same line as JSX.
     let ctx = LintContext::new("<Card>\ntext\n", MarkdownFlavor::MDX, None);
@@ -4945,6 +5058,28 @@ fn test_unclosed_comment_in_an_admonition_stops_at_the_next_admonition() {
     let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
     assert!(ctx.is_in_html_comment(content.find("hidden text").unwrap()));
     assert!(!ctx.is_in_html_comment(content.find("visible text").unwrap()));
+}
+
+#[test]
+fn test_unclosed_comment_in_a_nested_container_stops_where_that_container_does() {
+    for content in [
+        "!!! note\n\n    === \"A\"\n\n        <!-- open\n        hidden\n\n    shown\n",
+        "=== \"A\"\n\n    !!! note\n\n        <!-- open\n        hidden\n\n    shown\n",
+        "!!! note\n\n    === \"A\"\n\n        <!-- open\n        hidden\n\n    === \"B\"\n\n        shown\n",
+        "!!! note\n\n    === \"A\"\n\n        <!-- open\n        hidden\n\n!!! note\n\n    shown\n",
+        // The container that holds the comment holds the nested one too.
+        "!!! note\n\n    <!-- open\n    === \"A\"\n\n        hidden\n\n    hidden\n\nshown\n",
+        "=== \"A\"\n\n    <!-- open\n    !!! note\n\n        hidden\n\n    hidden\n\nshown\n",
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        for (index, line) in ctx.lines.iter().enumerate() {
+            let text = line.content(content).trim();
+            if matches!(text, "hidden" | "shown") {
+                let in_comment = ctx.is_in_html_comment(line.byte_offset + line.indent);
+                assert_eq!(in_comment, text == "hidden", "line {index}: {content}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -7003,6 +7138,120 @@ fn test_indented_code_in_a_quoted_footnote_holds_no_rule() {
     assert_eq!(rule_line_of("> [^a]: o\n>\n>     ***\n\nref[^a]\n"), Some(3));
 }
 
+/// The body of a footnote is indented four columns, so its text looks like code and
+/// its indented code stands four columns further in. The MDX tree has no indented code.
+#[test]
+fn code_in_a_footnote_is_code_and_its_text_is_not() {
+    let every = [
+        MarkdownFlavor::Standard,
+        MarkdownFlavor::MkDocs,
+        MarkdownFlavor::MDX,
+        MarkdownFlavor::Pandoc,
+        MarkdownFlavor::Quarto,
+        MarkdownFlavor::Obsidian,
+        MarkdownFlavor::Kramdown,
+        MarkdownFlavor::AzureDevOps,
+        MarkdownFlavor::MyST,
+        MarkdownFlavor::Hugo,
+        MarkdownFlavor::MDG,
+        MarkdownFlavor::GhAw,
+    ];
+    // Each case: the document, and its lines that are code, from 0.
+    let cases: [(&str, &[usize]); 9] = [
+        ("ref[^a]\n\n[^a]: o\n\n        code\n\n    text\n", &[4]),
+        (
+            "ref[^a]\n\n[^a]: o\n\n    text\n\n        code\n\n        code\n",
+            &[6, 7, 8],
+        ),
+        ("ref[^a]\n\n[^a]: o\n\n\tcode or text\n\n\t\tcode\n\n\ttext\n", &[6]),
+        // Code that opens the footnote, and code that ends the document.
+        ("ref[^a]\n\n[^a]:\n\n        code", &[4]),
+        ("> ref[^a]\n>\n> [^a]: o\n>\n>         code\n>\n>     text\n", &[4]),
+        (
+            "ref[^a]\n\n[^a]: o\n\n    > q\n    >\n    >     code\n    > text\n",
+            &[6],
+        ),
+        ("ref[^a]\n\n[^a]: o\n\n    - i\n\n          code\n\n      text\n", &[6]),
+        // A paragraph goes on over any indentation.
+        ("ref[^a]\n\n[^a]: o\n        text\n", &[]),
+        // After the footnote.
+        ("ref[^a]\n\n[^a]: o\n\n        code\n\ntext\n\n    code\n", &[4, 8]),
+    ];
+    let code_lines = |content: &str, flavor| -> Vec<usize> {
+        let ctx = LintContext::new(content, flavor, None);
+        let marked: Vec<_> = (0..ctx.lines.len())
+            .filter(|&line| ctx.lines[line].in_code_block)
+            .collect();
+        // The ranges say the same as the lines.
+        for (line, info) in ctx.lines.iter().enumerate() {
+            let text = info.content(content).trim_end();
+            if text.trim_start_matches(['>', ' ']).is_empty() {
+                continue;
+            }
+            let last = info.byte_offset + text.len() - 1;
+            let in_range = ctx.code_blocks.iter().any(|&(start, end)| (start..end).contains(&last));
+            assert_eq!(in_range, info.in_code_block, "{flavor:?} line {line}: {content:?}");
+        }
+        marked
+    };
+    for flavor in every {
+        for (content, expected) in cases {
+            let expected = if flavor == MarkdownFlavor::MDX { &[] } else { expected };
+            assert_eq!(code_lines(content, flavor), expected, "{flavor:?}: {content:?}");
+            let below_front_matter = format!("---\ntitle: A\n---\n{content}");
+            let expected: Vec<_> = expected.iter().map(|line| line + 3).collect();
+            assert_eq!(
+                code_lines(&below_front_matter, flavor),
+                expected,
+                "{flavor:?}: {below_front_matter:?}"
+            );
+        }
+        // A fence says that it is code in every flavor.
+        let fenced = "ref[^a]\n\n[^a]: o\n\n    ```sh\n    code\n    ```\n\n    text\n";
+        assert_eq!(code_lines(fenced, flavor), [4, 5, 6], "{flavor:?}");
+    }
+    // The text of an admonition in a footnote is as far in as the code of the footnote.
+    let admonition = "ref[^a]\n\n[^a]: o\n\n    !!! note\n        text\n\n            code\n";
+    assert_eq!(code_lines(admonition, MarkdownFlavor::MkDocs), [7]);
+    // MDX has no indented code either where its own parser cannot read the document.
+    let braces = "ref[^a]\n\n[^a]: o\n\n        text\n\ntext {#}\n";
+    assert_eq!(code_lines(braces, MarkdownFlavor::MDX), [0; 0]);
+}
+
+/// A footnote whose first line holds code is defined on that line all the same, for the
+/// rules that compare the definitions with the references.
+#[test]
+fn a_footnote_that_starts_with_code_is_defined() {
+    use crate::rule::Rule;
+    use crate::rules::{MD066FootnoteValidation, MD067FootnoteDefinitionOrder};
+
+    for code in [">     code", "-     code", "```\n    code\n    ```"] {
+        let content = format!("[^b] and [^a].\n\n[^a]: {code}\n\n[^b]: {code}\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(ctx.lines[2].in_code_block, "{content}");
+        let missing = MD066FootnoteValidation::new().check(&ctx).unwrap();
+        assert!(missing.is_empty(), "{content}: {missing:?}");
+        let order = MD067FootnoteDefinitionOrder::new().check(&ctx).unwrap();
+        assert_eq!(order.len(), 1, "{content}: {order:?}");
+    }
+    // One that a sample shows is no definition, whatever the front matter holds.
+    for (flavor, content) in [
+        (MarkdownFlavor::Standard, "Text[^a].\n\n```\n[^a]: Note\n```\n"),
+        (
+            MarkdownFlavor::Standard,
+            "---\nnotes: |\n  ~~~\n---\nText[^a].\n\n~~~\n[^a]: ```text\n    code\n    ```\n~~~\n",
+        ),
+        (
+            MarkdownFlavor::AzureDevOps,
+            "Text[^a].\n\n:::text\n\n[^a]: Note\n\n:::\n",
+        ),
+    ] {
+        let ctx = LintContext::new(content, flavor, None);
+        let missing = MD066FootnoteValidation::new().check(&ctx).unwrap();
+        assert_eq!(missing.len(), 1, "{content}: {missing:?}");
+    }
+}
+
 #[test]
 fn indented_code_in_a_quote_opened_on_a_list_item_line_is_code() {
     // CommonMark: the quote holds the code, so the line is a code block line
@@ -7099,6 +7348,381 @@ fn builtin_inline_rules_keep_owned_views_unmaterialized() {
     }
 }
 
+/// The body of a container is parsed for its inline code wherever the container stands,
+/// and the text around the container is not part of it.
+#[test]
+fn inline_code_in_a_nested_container_is_found() {
+    let cases = [
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    === \"A\"\n\n        A `code` span\n\n    Text\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "=== \"A\"\n\n    !!! note\n\n        A `code` span\n\n    Text\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    Text\n\n    !!! tip\n\n        Text\n\n    A `code` span\n",
+        ),
+        // A span ends with the container that it is in.
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    !!! tip\n        One `` tick\n\n    A `code` span and `` ticks\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    ===+ \"One `` tick\"\n        A `code` span and `` ticks\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n\t!!! tip\n\t\tOne `` tick\n     A `code` span and `` ticks\n",
+        ),
+        // An inline tag opens no block.
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n    <span>\n    A `code` span\n    </span>\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    !!! tip\n        <span class=\"a\">\n        A `code` span\n        </span>\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n    !!! tip\n        Text\n    <span>\n    A `code` span\n    </span>\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n    ~~~\n    sample\n    ~~~\n    <span>\n    A `code` span\n    </span>\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    !!! tip\n        <div>\n        An `html` element\n        </div>\n\n        A `code` span\n",
+        ),
+        // A tab reaches the next multiple of four columns.
+        (MarkdownFlavor::MkDocs, "!!! note\n\n\tText\n\n     A `code` span\n"),
+        (MarkdownFlavor::MkDocs, "!!! note\n\n     Text\n\t\tA `code` span\n"),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    !!! tip\n\n\t\tText\n\n            x = `y`\n\n        A `code` span\n",
+        ),
+        // Text behind a nested body goes on in the item that holds the body.
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    - Item\n\n        !!! tip\n\n            Text\n\n        Text\n    goes on\n\n        A `code` span\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "<div markdown>\n\n    A `code` span\n\n</div>\n",
+        ),
+        (MarkdownFlavor::MyST, "```{note}\nA `code` span\n```\n"),
+        (MarkdownFlavor::MyST, "~~~{warning} Title\n\nA `code` span\n~~~\n"),
+        // A code block in the body stays code.
+        (
+            MarkdownFlavor::MyST,
+            "````{note}\n~~~python\nx = `y`\n~~~\nA `code` span\n````\n",
+        ),
+        (MarkdownFlavor::MyST, ":::{note}\n```{tip}\nA `code` span\n```\n:::\n"),
+        (MarkdownFlavor::MyST, "- item\n\n  ```{note}\n  A `code` span\n  ```\n"),
+    ];
+    for (flavor, content) in cases {
+        let ctx = LintContext::new(content, flavor, None);
+        let spans = ctx.code_spans();
+        let found: Vec<_> = spans
+            .iter()
+            .map(|span| &content[span.byte_offset..span.byte_end])
+            .collect();
+        assert_eq!(found, ["`code`"], "{flavor:?}: {content}");
+        let start = content.find("`code`").unwrap();
+        assert_eq!(spans[0].byte_offset, start, "{flavor:?}: {content}");
+        assert_eq!(
+            spans[0].line,
+            content[..start].matches('\n').count() + 1,
+            "{flavor:?}: {content}"
+        );
+    }
+    // A directive that holds a sample has no inline code.
+    let ctx = LintContext::new("```{code-block} md\nA `code` span\n```\n", MarkdownFlavor::MyST, None);
+    assert!(ctx.code_spans().is_empty());
+}
+
+/// The body of a directive has indented code and samples in nested directives, as a
+/// document has them, and inline code in the rest of it.
+#[test]
+fn code_in_a_directive_body_is_code_and_its_text_is_not() {
+    // A line with a `sample` is code, and one with a `text` is not, nor is the marker of
+    // a directive.
+    for content in [
+        "```{note}\n\n    a `sample`\n```\n",
+        "```{note}\na `text`\n\n    a `sample`\n\n    a `sample`\n\na `text`\n```\n",
+        "```{note}\n\n\ta `sample`\n```\n",
+        "```{note}\n:class: tip\n\n    a `sample`\n\na `text`\n```\n",
+        "```{note}\n\n    a `sample`\na `text`\n```\n",
+        // A paragraph goes on over any indentation.
+        "```{note}\na `text`\n    a `text`\n```\n",
+        "```{note}\n- a `text`\n\n  a `text`\n\n      a `sample`\n```\n",
+        // The columns count from the fence, or from the container that it is in.
+        "   ```{note}\n   a `text`\n\n      a `text`\n\n       a `sample`\n   ```\n",
+        "- item\n\n  ```{note}\n  a `text`\n\n     a `text`\n\n      a `sample`\n  ```\n",
+        "- ```{note}\n  a `text`\n\n \ta `text`\n\n\t  a `sample`\n  ```\n",
+        "> ```{note}\n> a `text`\n>\n>    a `text`\n>\n>     a `sample`\n> ```\n",
+        "x[^a]\n\n[^a]: item\n\n    ```{note}\n    a `text`\n\n        a `sample`\n    ```\n",
+        "x[^a]\n\n[^a]: item\n\n    ```{note}\n\n        a `sample`\n    ```\n",
+        "x[^a]\n\n[^a]: ```{note}\n    a `text`\n\n        a `sample`\n    ```\n",
+        "Term\n\n: item\n\n  ```{note}\n  a `text`\n\n      a `sample`\n  ```\n",
+        "> Term\n>\n> :   item\n>\n>     ```{note}\n>     a `text`\n>\n>         a `sample`\n>     ```\n",
+        "> Term\n>\n> :   ```{note}\n>     a `text`\n>\n>         a `sample`\n>     ```\n",
+        "- x[^a]\n\n  [^a]: item\n\n      ```{note}\n      a `text`\n\n          a `sample`\n      ```\n",
+        // Directives in the body.
+        "````{note}\n```{code-block}\na `sample`\n```\na `text`\n````\n",
+        "```{note}\n:::{code-block}\na `sample`\n:::\na `text`\n```\n",
+        "```{note}\n:::{raw} html\na `sample`\n:::\na `text`\n```\n",
+        "```{note}\n:::{tip}\na `text`\n:::\na `text`\n```\n",
+        "> ```{note}\n> :::{code-block}\n> a `sample`\n> :::\n> a `text`\n> ```\n",
+        "> ```{note}\n> :::{tip}\n> :class: a `sample`\n> a `text`\n> :::\n> ```\n",
+        // A directive can close with more colons than it opens with, and does not open four
+        // columns in.
+        "```{note}\n:::{code-block}\na `sample`\n::::\na `text`\n```\n",
+        "```{note}\na `text`\n    :::{code-block} `text`\n    a `text`\n```\n",
+        // One opens in the item of a quote that it ends.
+        "```{note}\n10. > a `text`\n    :::{code-block} sh\n    a `sample`\n    :::\n```\n",
+        // What looks like a directive is part of the sample or the data around it.
+        "```{note}\n::::{code-block} md\n:::{tip} `sample`\n::::\na `text`\n```\n",
+        "```{note}\n::::{csv-table}\n:::{tip} `sample`\n::::\na `text`\n```\n",
+        "```{note}\n::::{tip}\n:::{code-block}\na `sample`\n:::\na `text`\n::::\na `text`\n```\n",
+        "```{note}\n:::::{tip}\n::::{code-block}\n:::{tip} `sample`\n::::\na `text`\n:::::\n```\n",
+        // Options stay code behind the marker of a quote too.
+        "```{note}\n---\nclass: a `sample`\n---\na `text`\n```\n",
+        "> ```{note}\n> ---\n> class: a `sample`\n> ---\n> a `text`\n> ```\n",
+        "> ```{note}\n> :class: a `sample`\n> a `text`\n> ```\n",
+        "10. ```{note}\n    :::{code-block}\n    a `sample`\n    :::\n    a `text`\n    ```\n",
+        // A backtick in one cell of a table does not open code in the next, nor does
+        // one in a directive open code behind it.
+        "```{note}\n| a | b |\n| - | - |\n| A ` | a `text` |\n```\n",
+        "```{note}\n:::{tip}\na ` tick\n:::\na `text`\n```\n",
+        "```{note}\n:::{code-block}\na ` tick\n:::\na `text`\n```\n",
+        // What a sample opens ends with it.
+        "```{note}\n:::{code-block} html\n<pre>\n:::\n\n~~~\na `sample`\n~~~\n\na `text`\n```\n",
+        "```{note}\n:::{code-block} html\n<!--\n:::\n\na `text`\n```\n",
+        "```{note}\n:::{code-block}\n~~~\n:::\na `text`\n\n~~~\na `sample`\n~~~\n```\n",
+        "```{note}\n:::{code-block}\n<pre>\n:::\n:::{raw} html\n<pre>\n:::\n~~~\na `sample`\n~~~\n```\n",
+        // A sample or a comment can show a directive, which opens nothing.
+        "```{note}\n~~~\n:::{code-block} `sample`\n~~~\na `text`\n```\n",
+        "```{note}\n:::{code-block}\n<pre>\n:::\n~~~\n:::{tip} `sample`\n~~~\na `text`\n```\n",
+        "```{note}\n<!--\n:::{code-block}\n-->\n\na `text`\n```\n",
+        "```{note}\nA <!-- comment\n:::{code-block}\n--> here\n\na `text`\n```\n",
+        "```{note}\na `text`\n\n<!--\n:::{code-block}\n```\n",
+        "```{note}\n<pre>\n:::{code-block}\n</pre>\n\na `text`\n```\n",
+        "```{note}\n<div>\n:::{code-block}\n</div>\n\na `text`\n```\n",
+        // Text in HTML can end a directive around it.
+        "```{note}\n:::{code-block}\na `sample`\n<div>\n:::\n\na `text`\n```\n",
+        // The text of an item goes on behind a sample that starts it.
+        "```{note}\n-   ~~~\n    a `sample`\n    ~~~\n\n    a `text`\n```\n",
+        // A footnote is read as in the document.
+        "```{note}\nx[^a]\n\n[^a]: a `text`\n\n    a `text`\n\n        a `sample`\n```\n",
+        // The body of a directive is not a page, so it has no front matter.
+        "````{note}\n+++\n\n~~~\n+++\na `sample`\n~~~\n\na `text`\n````\n",
+        // The options of a directive in the body can show another one, until they end, or
+        // the directive does.
+        "```{note}\n::::{figure} a.png\n---\nalt: |-\n  :::{code-block} `sample`\n---\n\na `text`\n::::\na `text`\n```\n",
+        "```{note}\n:::{tip}\n---\nalt: a `sample`\n:::\na `text`\n:::{tip}\na `text`\n:::\n```\n",
+        // The marker of a directive ends the text above it.
+        "```{note}\n:::{tip}\n    a `sample`\n:::\na `text`\n```\n",
+        "```{note}\na `text`\n:::{tip}\n    a `sample`\n\na `text`\n:::\n    a `sample`\n```\n",
+        "```{note}\n:::{tip}\n2. item\n\n   a `text`\n\n       a `sample`\n:::\n```\n",
+        // A directive takes its indentation off its body, and so does one in it. The text
+        // behind it stands where it is.
+        "```{note}\n  :::{tip}\n  a `text`\n    ~~~\n    a `sample`\n    ~~~\n\n    a `text`\n\n      a `sample`\n  :::\n\n    a `sample`\n```\n",
+        "```{note}\n  ::::{tip}\n    :::{hint}\n    a `text`\n\n       a `text`\n\n        a `sample`\n    :::\n\n     a `text`\n\n      a `sample`\n  ::::\n```\n",
+        "```{note}\n  :::{tip}\na `text`\n\n    a `text`\n\n      a `sample`\n  :::\n```\n",
+        "```{note}\n- item\n\n  :::{tip}\n  a `text`\n\n     a `text`\n\n      a `sample`\n  :::\n\n    a `text`\n\n      a `sample`\n```\n",
+        // A directive that closes ends the list in it, also when its marker is indented.
+        "```{note}\n:::{tip}\n- item\n  :::\n\n  a `text`\n\n    a `sample`\n```\n",
+        // Only some directives hold a sample.
+        "```{note}\n:::{container} a\na `text`\n:::\n:::{my-own}\na `text`\n:::\n:::{raw:latex}\na `sample`\n:::\n```\n",
+        // An indented line below an option is text.
+        "```{note}\n:::{tip}\n:class: a `sample`\n  - a `text`\n  - a `text`\n:::\n```\n",
+        "```{note}\n:class: a `sample`\n  - a `text`\n```\n",
+        // A closed fence is a sample directly below HTML too, and the HTML goes on.
+        "```{note}\n<hr>\n~~~\na `sample`\n~~~\n\na `text`\n```\n",
+        "> ```{note}\n> <hr>\n> ~~~\n> a `sample`\n>\n> a `sample`\n> ~~~\n>\n> a `text`\n> ```\n",
+        "```{note}\n<pre>\n~~~\na `sample`\n~~~\n</pre>\n\na `text`\n```\n",
+        "```{note}\n- <hr>\n  ~~~\n  a `sample`\n  ~~~\n\n  a `text`\n```\n",
+        "```{note}\n<hr>\n~~~\na `sample`\n~~~\n<hr>\n~~~\na `sample`\n~~~\n\na `text`\n```\n",
+        "```{note}\n<hr>\n~~~\na `sample`\n\n<pre>\n~~~\n\na `text`\n```\n",
+        "```{note}\n<hr>\n~~~\n:::{code-block} `sample`\n~~~\n\na `text`\n```\n",
+        // Below a comment on one line it is a fence for the parser, which ends the list.
+        "```{note}\n- <!-- comment -->\n~~~\na `sample`\n~~~\n\n    a `sample`\n```\n",
+        // Below HTML, a fence of any kind starts with a header that the parser accepts.
+        "```{note}\n<hr>\n~~~{code-block} sh `sample`\na `sample`\n~~~\n\na `text`\n```\n",
+        "```{note}\n<hr>\n~~~ title `sample`\na `sample`\n~~~\n\na `text`\n```\n",
+        // The end of a directive ends the HTML in it.
+        "```{note}\n:::{tip}\n<hr>\n:::\n~~~{code-block} sh\na `sample`\n~~~\n```\n",
+        "```{note}\n:::{tip}\n<hr>\n:::\n:::{code-block} sh\na `sample`\n:::\n\na `text`\n```\n",
+        "```{note}\n:::{tip}\n<hr>\n:::\n    a `sample`\n\na `text`\n```\n",
+        "```{note}\n::::{tip}\n:::{tip}\n<hr>\n:::\n<hr>\n::::\n    a `sample`\n```\n",
+        // One that stands left of the HTML ends the list around it too.
+        "```{note}\n:::{tip}\n- <hr>\n  :::\n\n  a `text`\n\n    a `sample`\n```\n",
+        // In a list, a directive opens and closes up to three columns in from the text.
+        "```{note}\n10. a\n\n    :::{code-block} sh\n    a `sample`\n    :::\n\n11. a `text`\n```\n",
+        "```{note}\n10. a\n\n       :::{code-block} sh\n    a `sample`\n       :::\n\n11. a `text`\n```\n",
+        "```{note}\n1. a\n\n   :::{code-block} sh\n   a `sample`\n      :::\n\n2. a `text`\n```\n",
+        "```{note}\n- a\n  - b\n\n    :::{code-block} sh\n    a `sample`\n    :::\n\n- a `text`\n```\n",
+        // A backtick behind the first ones makes a line text, also next to HTML.
+        "````{note}\n<hr>\n\n```sh `text`\na `text`\n```\n````\n",
+        "````{note}\n<hr>\n```sh `a`\n:::{tip}\n```\n````\n",
+        // The end of a list item ends a directive that is open in it.
+        "```{note}\n1. a\n\n    :::{code-block} sh\n    a `sample`\n\n2. a `text`\n```\n",
+        "```{note}\n- a\n\n  :::{code-block} sh\n  a `sample`\n\na `text`\n```\n",
+        "```{note}\n- a\n\n  :::{code-block} sh\n  a `sample`\n a `text`\n```\n",
+        "```{note}\n- a\n\n  :::{code-block} sh\n  a `sample`\n:::\na `text`\n```\n",
+        "```{note}\n- a\n\n  :::{code-block} sh\n  a `sample`\n:::\n    a `sample`\n```\n",
+        "```{note}\n- a\n\n  :::{code-block} sh\n  a `sample`\n\n  a `sample`\n  :::\n\n  a `text`\n```\n",
+        "```{note}\n- a\n\n  :::{code-block} sh\n  a `sample`\n\n:::{code-block} sh\na `sample`\n:::\na `text`\n```\n",
+        "```{note}\n- a\n\n   :::{tip}\n   a `text`\n\n- a\n\n      a `sample`\n\n  a `text`\n```\n",
+        "```{note}\n- a\n\n  :::{tip}\n  ---\n  alt: a `sample`\n\n- a `text`\n```\n",
+        "```{note}\n- a\n\n   ::::{note}\n   b\n\n:::\n:::\n\n  :::{tip}\n> c\n  :::\n\n    a `sample`\n```\n",
+        "```{note}\n:::{tip}\n- a\n\n  :::{code-block} sh\n  a `sample`\n\na `text`\n:::\n    a `sample`\n```\n",
+        // What closes a fence below HTML can be longer than its opener, and farther in.
+        "```{note}\n<hr>\n~~~\na `sample`\n~~~~\n\na `text`\n\n~~~\na `sample`\n~~~\n```\n",
+        "```{note}\n<hr>\n~~~\na `sample`\n   ~~~\n\na `text`\n\n~~~\na `sample`\n~~~\n```\n",
+        "```{note}\n<hr>\n~~~\n    ~~~\na `sample`\n~~~\n\na `text`\n```\n",
+        "```{note}\n<hr>\n~~~~\n~~~\na `sample`\n~~~~\n\na `text`\n```\n",
+        "```{note}\n<hr>\n~~~\n~~~ a `sample`\n~~~\n\na `text`\n```\n",
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MyST, None);
+        for (index, line) in ctx.lines.iter().enumerate() {
+            let text = line.content(content);
+            if text.contains("`sample`") || text.contains("`text`") || text.contains(":::") {
+                let sample = text.contains("`sample`");
+                assert_eq!(line.in_code_block, sample, "line {index} of {content:?}");
+            }
+        }
+        let spans: Vec<_> = ctx.code_spans().iter().map(|span| span.byte_offset).collect();
+        let texts: Vec<_> = content.match_indices("`text`").map(|(at, _)| at).collect();
+        assert_eq!(spans, texts, "{content:?}");
+    }
+    // Colons that stand farther in than a marker can are part of the sample.
+    let content = "```{note}\n1. a\n\n   :::{code-block} sh\n       :::\n   a\n   :::\n```\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::MyST, None);
+    let code: Vec<_> = ctx.lines.iter().map(|line| line.in_code_block).collect();
+    assert_eq!(code, [true, false, false, false, true, true, false, true]);
+    // The closing fence is no text, whatever the body leaves open.
+    let ctx = LintContext::new("```{note}\n<div>\nText\n```\n", MarkdownFlavor::MyST, None);
+    let code: Vec<_> = ctx.lines.iter().map(|line| line.in_code_block).collect();
+    assert_eq!(code, [true, false, false, true]);
+    // At the top level, the body of a sample is read as text, so every directive in it
+    // has its markers.
+    let ctx = LintContext::new(
+        "::::{code-block}\n:::{tip}\nText\n:::\n::::\n",
+        MarkdownFlavor::MyST,
+        None,
+    );
+    let markers: Vec<_> = ctx.lines.iter().map(|line| line.is_container_marker).collect();
+    assert_eq!(markers, [true, true, false, true, true]);
+    // Options show no directive there either.
+    let ctx = LintContext::new(
+        ":::{figure} a.png\n---\nalt: |-\n  :::{tip}\n---\n:::\n\n:::{tip}\nText\n:::\n",
+        MarkdownFlavor::MyST,
+        None,
+    );
+    let markers: Vec<_> = (0..ctx.lines.len())
+        .filter(|&line| ctx.lines[line].is_container_marker)
+        .collect();
+    assert_eq!(markers, [0, 5, 7, 9]);
+    assert!(!ctx.lines[6].in_myst_directive);
+    // Options without an end stop with their directive.
+    let ctx = LintContext::new(
+        ":::{note}\n---\nalt: a\n:::\n\n:::{tip}\nText\n:::\n",
+        MarkdownFlavor::MyST,
+        None,
+    );
+    let markers: Vec<_> = (0..ctx.lines.len())
+        .filter(|&line| ctx.lines[line].is_container_marker)
+        .collect();
+    assert_eq!(markers, [0, 3, 5, 7]);
+}
+
+/// The text of a container is in every container around it, and a fence is code in an
+/// element with Markdown in it too.
+#[test]
+fn a_line_in_nested_containers_is_in_all_of_them() {
+    for content in [
+        "=== \"Tab\"\n\n    !!! note\n\n        Text\n",
+        "!!! note\n\n    === \"Tab\"\n\n        Text\n",
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        let text = &ctx.lines[4];
+        assert!(text.in_admonition && text.in_content_tab, "{content}");
+        assert!(!text.in_code_block, "{content}");
+    }
+    for (content, sample) in [
+        (
+            "!!! note\n\n    <div markdown>\n\n    ```\n    #sample\n    ```\n\n    </div>\n",
+            4..7,
+        ),
+        (
+            "!!! note\n\n    <div markdown>\n\n    - Item\n\n        ~~~\n        #sample\n        ~~~\n\n    </div>\n",
+            6..9,
+        ),
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        let code: Vec<_> = (0..ctx.lines.len())
+            .filter(|&index| ctx.lines[index].in_code_block)
+            .collect();
+        assert_eq!(code, sample.collect::<Vec<_>>(), "{content}");
+    }
+}
+
+/// Inline code that goes on over a line is one span wherever it stands, and its second
+/// line continues it.
+#[test]
+fn inline_code_over_two_lines_in_a_container_is_one_span() {
+    for (flavor, content) in [
+        (MarkdownFlavor::MkDocs, "!!! note\n    `first\n    last`\n"),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    === \"Tab\"\n\n        `first\n        last`\n\n    Text\n",
+        ),
+        // An opener with more indentation than the text above it is part of the text.
+        (MarkdownFlavor::MkDocs, "!!! note\n\n    `first\n      === \"last`\"\n"),
+        // The margin of a container ends with it.
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    Text\n\n- Item\n\n    <div markdown>\n    `first\n   last`\n    </div>\n",
+        ),
+        // The text of a list item goes on behind what it holds, and may end with less
+        // indentation than it began with.
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    -   Item\n\n        !!! tip\n\n            Text\n\n        `first\n        last`\n\n    Text\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    -   Item\n\n        === \"Tab\"\n\n            Text\n\n        `first\n    last`\n\n        Text\n",
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    -   Item\n\n        ~~~\n        code\n        ~~~\n\n        `first\n        last`\n\n    Text\n",
+        ),
+        (MarkdownFlavor::MyST, "```{note}\n`first\nlast`\n```\n"),
+        (MarkdownFlavor::MyST, "> - ```{note}\n>   `first\n>   last`\n>   ```\n"),
+    ] {
+        for ending in ["\n", "\r\n"] {
+            let content = content.replace('\n', ending);
+            let ctx = LintContext::new(&content, flavor, None);
+            let start = content.find("`first").unwrap();
+            let end = content.find("last`").unwrap() + "last`".len();
+            let first = content[..start].matches('\n').count();
+            assert_eq!(ctx.inline_code_ranges(), [(start, end)], "{content:?}");
+            let continued: Vec<_> = (0..ctx.lines.len())
+                .filter(|&index| ctx.lines[index].in_code_span_continuation)
+                .collect();
+            assert_eq!(continued, [first + 1], "{content:?}");
+        }
+    }
+}
+
 #[test]
 fn source_code_ranges_preserve_continuation_and_supplement_metadata() {
     for source in [
@@ -7107,6 +7731,9 @@ fn source_code_ranges_preserve_continuation_and_supplement_metadata() {
         "é `first\nlast`\n",
         "!!! note\n    `first\n    last`\n",
         "=== \"Tab\"\n    `first\n    last`\n",
+        "!!! note\n\n    === \"Tab\"\n\n        `first\n        last`\n\n    Text\n",
+        "```{note}\n`first\nlast`\n```\n",
+        "> - ```{note}\n>   `first\n>   last`\n>   ```\n",
         "<Panel>\n`first\nlast`\n</Panel>\n",
         "{::comment}\n*hidden*\n{:/comment}\n*shown*\n",
     ] {
@@ -7117,6 +7744,7 @@ fn source_code_ranges_preserve_continuation_and_supplement_metadata() {
                 MarkdownFlavor::MkDocs,
                 MarkdownFlavor::MDX,
                 MarkdownFlavor::Kramdown,
+                MarkdownFlavor::MyST,
             ] {
                 let ctx = LintContext::new(&source, flavor, None);
                 let spans = ctx.code_spans();
@@ -8432,6 +9060,41 @@ fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
 }
 
 #[test]
+fn test_jsx_list_root_reads_elements_open_at_the_line_start() {
+    // `{unclosed` leaves no MDX parse, so the tag scan answers instead.
+    for ending in ["", "\n{unclosed\n"] {
+        for (content, expected) in [
+            ("- <Pic />\n- <Pic />\n  - c\n", [None, None, None]),
+            ("- <Pic>a</Pic>\n- <Pic>b</Pic>\n  - c\n", [None, None, None]),
+            (
+                "<A>\n\n  - <Pic />\n  - <Pic />\n  - c\n\n</A>\n",
+                [Some(3), Some(3), Some(3)],
+            ),
+        ] {
+            let content = format!("{content}{ending}");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let first = if expected[0].is_some() { 3 } else { 1 };
+            let roots: Vec<_> = (first..first + 3).map(|line| ctx.jsx_list_root(line)).collect();
+            assert_eq!(roots, expected, "{content:?}");
+        }
+
+        // The line that opens an element starts outside it, the closing line inside.
+        let content = format!("- <A>\n  text\n  </A>\n- <Pic />\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let starts: Vec<_> = ctx.lines[..4].iter().map(|line| line.jsx_element.is_some()).collect();
+        assert_eq!(starts, [false, true, true, false], "{content:?}");
+
+        // Each line has the innermost element, and the outer one again after it.
+        let content = format!("<A>\n\n<B>\n\n- x\n\n</B>\n<B>\n\n- y\n\n</B>\n\n- z\n\n</A>\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let [outer, first, second, after] = [3, 5, 10, 14].map(|line| ctx.lines[line - 1].jsx_element);
+        assert!(outer.is_some() && first.is_some() && second.is_some(), "{content:?}");
+        assert!(first != outer && second != outer && first != second, "{content:?}");
+        assert_eq!(after, outer, "{content:?}");
+    }
+}
+
+#[test]
 fn test_mdx_list_in_jsx_controls() {
     let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
     // The same text outside a component keeps its CommonMark reading: four
@@ -8469,4 +9132,800 @@ fn test_mdx_indented_break_in_jsx_is_a_horizontal_rule() {
     assert_eq!(horizontal_rule_line(&ctx), None);
     let ctx = LintContext::new("<Note>\n\n    ***x\n</Note>\n", MarkdownFlavor::MDX, None);
     assert_eq!(horizontal_rule_line(&ctx), None);
+}
+
+/// Every rule reads a document as if the body of a `highlight` shortcode were
+/// plain words, whatever is written in it.
+mod highlight_bodies {
+    use super::*;
+
+    const BODIES: [&str; 32] = [
+        "```",
+        "~~~md\n# a",
+        "<!-- a",
+        "<div>\n<pre>",
+        "$$\na",
+        "`a",
+        "[^1]: a\n\n[^2]: b",
+        "[ref]: https://example.com/a\n[other]: b",
+        "- a\n  - b",
+        "> a",
+        "# a\n\n### b",
+        "    a\n\n    b",
+        "a\n===",
+        "| a | b |\n| - | - |",
+        "$`a",
+        "[missing]: u",
+        "{% raw %}",
+        "text\n{% if a %}",
+        "<!-- rumdl-disable -->",
+        "%% a",
+        ":::",
+        "::: note",
+        "/// note",
+        "{::comment}",
+        "<div markdown=\"1\">",
+        "!!! note",
+        "---\na: b",
+        "+---+\n| a |",
+        "$a",
+        "<b title=\"",
+        "[a](<b",
+        "*a [b",
+    ];
+
+    const FLAVORS: [MarkdownFlavor; 12] = [
+        MarkdownFlavor::Standard,
+        MarkdownFlavor::Hugo,
+        MarkdownFlavor::Kramdown,
+        MarkdownFlavor::Obsidian,
+        MarkdownFlavor::MkDocs,
+        MarkdownFlavor::Pandoc,
+        MarkdownFlavor::Quarto,
+        MarkdownFlavor::MyST,
+        MarkdownFlavor::AzureDevOps,
+        MarkdownFlavor::MDX,
+        MarkdownFlavor::MDG,
+        MarkdownFlavor::GhAw,
+    ];
+
+    /// Text in one paragraph with the shortcode, on both sides of it.
+    const TOUCHING_BEFORE: &str = "# Title\n\nA “b” `c  d` and [e][f]  g:\n";
+    const TOUCHING_AFTER: &str = "\nThen `c  d`, $x  y$ and “b” $`c  d`$  [g][missing] in <b>h</b>, *i* and k* at https://example.com/x here… ](v)\n> quote [f]\n\n[^1]: a\n\n[f]: https://example.com/f\n";
+
+    /// Text whose reading a body could change, on both sides of it.
+    const BEFORE: &str = "# Title\n\nA [link][ref], a $x$ and a note[^2].\n\n";
+    const AFTER: &str = "\n\n## Next  part ##\n\nA line\\\nand [another][other] with $y$ , a note[^1] and `code`.\n\n#### Deeper\n\n* one\nlazy\n* two\n\n> quote\nlazy\n\n$$\nz  =  1\n$$\n\n    indented  code\n\n```c\nx\n```\n\n~~~\ny\n~~~\nA “quoted” [ref] and https://example.com/x here…\n\n### Ends. <!-- c -->\n\nA [b][missing] and [missing], cost $`c  d`$ \"x\".\n\nText\n{% if a %}\n[ref]: https://example.com/again\n{% endif %}\n\n[^1]: First  note\n    # Heading in note\n[^2]: Second.\n\n[ref]: https://example.com/ref\n[other]: <https://example.com/оther>\n";
+
+    /// One test for each flavor and configuration, so they run in parallel. The
+    /// `match` fails to compile when a flavor is missing.
+    macro_rules! a_body_changes_no_warning_outside_it {
+        ($($name:ident: $flavor:ident,)*) => {
+            const _: fn(MarkdownFlavor) = |flavor| match flavor {
+                $(MarkdownFlavor::$flavor => (),)*
+            };
+
+            mod default_styles {
+                use super::*;
+                $(#[test]
+                fn $name() {
+                    assert_bodies_are_opaque_with_default_styles(MarkdownFlavor::$flavor);
+                })*
+            }
+
+            mod explicit_styles {
+                use super::*;
+                $(#[test]
+                fn $name() {
+                    assert_bodies_are_opaque_with_explicit_styles(MarkdownFlavor::$flavor);
+                })*
+            }
+        };
+    }
+
+    a_body_changes_no_warning_outside_it! {
+        standard: Standard,
+        hugo: Hugo,
+        kramdown: Kramdown,
+        obsidian: Obsidian,
+        mkdocs: MkDocs,
+        pandoc: Pandoc,
+        quarto: Quarto,
+        myst: MyST,
+        azure_devops: AzureDevOps,
+        mdx: MDX,
+        mdg: MDG,
+        gh_aw: GhAw,
+    }
+
+    fn assert_bodies_are_opaque_with_default_styles(flavor: MarkdownFlavor) {
+        assert_bodies_are_opaque(
+            &crate::config::Config::default(),
+            flavor,
+            &[
+                "MD001", "MD003", "MD022", "MD034", "MD046", "MD048", "MD052", "MD064", "MD067", "MD095",
+            ],
+        );
+    }
+
+    fn assert_bodies_are_opaque_with_explicit_styles(flavor: MarkdownFlavor) {
+        let styled = toml::from_str(
+            "[MD003]\nstyle = \"setext_with_atx\"\n[MD004]\nstyle = \"plus\"\n[MD035]\nstyle = \"***\"\n\
+             [MD046]\nstyle = \"fenced\"\n[MD048]\nstyle = \"backtick\"\n[MD063]\nstyle = \"title_case\"\n\
+             [MD013]\nreflow = true\nreflow-mode = \"normalize\"\n",
+        )
+        .unwrap();
+        assert_bodies_are_opaque(&styled, flavor, &["MD003", "MD004", "MD013", "MD046", "MD048", "MD063"]);
+    }
+
+    /// Runs every rule on each body and on plain words of the same shape. The body
+    /// stays as it is and the text around it gets the same warnings and fixes.
+    /// `reporting` names rules that must have something to report, as evidence that
+    /// the comparison covers them.
+    fn assert_bodies_are_opaque(config: &crate::config::Config, flavor: MarkdownFlavor, reporting: &[&str]) {
+        let rules = crate::rules::all_rules(config);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut differ = Vec::new();
+        let edited = std::cell::RefCell::new(Vec::new());
+        for body in BODIES {
+            let plain: String = body.chars().map(|c| if c.is_whitespace() { c } else { 'x' }).collect();
+            for (before, after) in [(BEFORE, AFTER), (TOUCHING_BEFORE, TOUCHING_AFTER)] {
+                let read = |body: &str| {
+                    let source = format!("{before}{{{{< highlight c >}}}}\n{body}\n{{{{< /highlight >}}}}{after}");
+                    let first = before.lines().count() + 2;
+                    let last = first + body.lines().count() - 1;
+                    let ctx = LintContext::new(&source, flavor, None);
+                    rules
+                        .iter()
+                        .map(|rule| {
+                            // A rule without a fix reports that as an error.
+                            let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
+                            let highlight = |body: &str| format!("\n{body}\n{{{{< /highlight >}}}}");
+                            if !fixed.contains(&highlight(body)) {
+                                edited.borrow_mut().push(format!("{flavor:?} {body:?} {}", rule.name()));
+                            }
+                            let warnings = rule
+                                .check(&ctx)
+                                .unwrap()
+                                .into_iter()
+                                .filter(|warning| !(first..=last).contains(&warning.line))
+                                .map(|warning| {
+                                    let fix = warning.fix.map(|fix| (fix.range, fix.replacement));
+                                    (rule.name(), warning.line, warning.column, warning.message, fix)
+                                })
+                                .collect::<Vec<_>>();
+                            (warnings, fixed.replacen(&highlight(body), "", 1))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for ((actual, expected), rule) in read(body).into_iter().zip(read(&plain)).zip(&rules) {
+                    seen.extend(expected.0.iter().map(|warning| warning.0));
+                    if actual != expected {
+                        let name = rule.name();
+                        differ.push(format!(
+                            "{name} {flavor:?} {body:?}\n  got  {actual:?}\n  want {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        let edited = edited.into_inner();
+        assert!(differ.is_empty(), "{}\nedited: {edited:#?}", differ.join("\n"));
+        assert!(edited.is_empty(), "{edited:#?}");
+        // MDX has no indented code for MD046 to report.
+        let exempt = (flavor == MarkdownFlavor::MDX).then_some("MD046");
+        for rule in reporting.iter().filter(|rule| Some(**rule) != exempt) {
+            assert!(seen.contains(rule), "{rule} reported nothing: {seen:?}");
+        }
+    }
+
+    /// Documents where code touches the Markdown around it, or opens something
+    /// that only a rule's own scan of the text would follow past the shortcode.
+    const TIGHT: [&str; 39] = [
+        "# T\n\n[a]: z\n\n| a |\n|---|\n{{< highlight c >}}1. a\n1. b\n{{< /highlight >}}\n",
+        "# T\n\n[a]: z\n\ntext\n{{< highlight c >}}\n<!-- a\n{{< /highlight >}}\n\n[a]: v\n[^1]: note\n",
+        "[^1]: d\n{{< highlight c >}}<A b={c}>\n{{< /highlight >}}\n",
+        "---\nt: a\n---\n\n$$\na\n{{< highlight c >}}$${{< /highlight >}} <b>bold</b>\n",
+        "<b title=\"{{< highlight c >}}{% raw %}{{< /highlight >}}\n\n{% if a %}\n[j]: http://e.com\n{% endif %}\n\n[j] and [t][j]\n",
+        "# T\n\n> a\n> {{< highlight c >}}\n> a\n> \n> <div>\n> {{< /highlight >}} text \"quoted\" -- and... so\n\nsee [^1] and [^2]\n\n# T\n",
+        "    code\n\n{{< highlight c >}}\n<?a\n{{< /highlight >}} para\n[x]: http://e.com\nand [x] or [t][x]\n",
+        "# T\n\n$$\na\n{{< highlight c >}}\n<script>\n{{< /highlight >}}\n\n# First\n\n[p](http://p\u{430}ypal.com) and <http://p\u{430}ypal.com>\n\n***\n",
+        "# T\n\na $b {{< highlight c >}}&eacute;{{< /highlight >}}\n-->\n",
+        // Code in a footnote, after a list, in a table and in a heading.
+        "# T\n\nsee [^1]\n\n[^1]: d\n\n    {{< highlight c >}}\n    # a\n\n\n    * b  c\n    #d e\n    {{< /highlight >}}\n",
+        "# T\n\n1. a\n{{< highlight c >}}\n```\n{{< /highlight >}}\n",
+        "# T\n\n- a {{< highlight c >}}\n#x\n{{< /highlight >}}\n- b\n",
+        "# T\n\n- a\n- b {{< highlight c >}}\n\n#x\n{{< /highlight >}}\n",
+        "# T\n\n| a | b |\n|---|---|\n| c | {{< highlight c >}}\n#x\n{{< /highlight >}} |\n| d | e |\n",
+        "# T\n\n| a | b |\n|---|---|\n| c | {{< highlight c >}}\n\n(x\n{{< /highlight >}}\n",
+        "# T\n\npara\n{{< highlight c >}}#x\n{{< /highlight >}} | a | b |\n|---|---|\n| c | d |\n",
+        "# T\n\npara\n{{< highlight c >}}#x\n{{< /highlight >}} | b |\n|---|---|\n| c | d |\n",
+        "# T {{< highlight c >}}\n#x\n{{< /highlight >}}\n\ntext\n",
+        "# T\n\ntext\n\n## U {{< highlight c >}}\n\n#x\n{{< /highlight >}}\n",
+        "# T\n\na {{< highlight c >}}\n#x\n{{< /highlight >}}\n---\n\ntext\n",
+        "# T\n\n> a {{< highlight c >}}\n> #x\n> {{< /highlight >}} b\n> c\n> ===\n\ntext\n",
+        // Code on the line of the text around it.
+        "# T\n\na {{< highlight c >}}x[^1]{{< /highlight >}} b\n",
+        "# T\n\na {{< highlight c >}}x[^1]{{< /highlight >}} b[^2]\n\n[^2]: c\n",
+        // Code that opens a tab set or an admonition.
+        "# T\n\n{{< highlight c >}}\n<!-- tabs-open -->\n{{< /highlight >}}\n\n### Tab\n",
+        "# T\n\n{{< highlight c >}}\n> #### a {: .info}\n{{< /highlight >}}\n\n#### Deep\n",
+        "[^a]: b\n\nx {{< highlight c >}}<!--{{< /highlight >}} &eacute; \u{2026} [^a] \"c\" -- d...\n",
+        "# T\n\n{{< highlight c >}}\n\n<!-- tabs-open -->\n{{< /highlight >}}\n\n### Tab\n\n<!-- tabs-close -->\n\n### Deep\n",
+        "# T\n\n| a | b |\n|---|---|\n| c | {{< highlight c >}}\n::: a\n{{< /highlight >}} <div>\nx\n</div>\n\n[[wiki page]]\n",
+        "# T\n\n[^1]: d\n    {{< highlight c >}}<pre>{{< /highlight >}} one \\! two \\- three\\\\\n\n    code\n",
+        "$$\na\n{{< highlight c >}}\n~~~\n{{< /highlight >}} -->\n\n{: .c}\n\npara\n[x]: http://e.com\nand [x] or [t][x]\n",
+        "# T\n\n[^1]: d\n    {{< highlight c >}}\n    a\n    \n    <div markdown>\n    {{< /highlight >}}\n&eacute; and &copy; here\n\n1. x\n3. y\n",
+        "<div>\n{{< highlight c >}}\n\n<?a\n\n{{< /highlight >}}\n\nline one\\\nline two  \nline three\n",
+        "# T\n\n{{< highlight c >}}\n$\n{{< /highlight >}}\n\na $x and\n\n- a\nb $5\n",
+        "- a\n\n{{< highlight c >}}\n- b\nc\n\n***\n{{< /highlight >}}\n\ntext\n",
+        "# T\n\n{{< highlight c >}}\n\n[a]: http://e.com\n[b c]: <\n{{< /highlight >}}\n\n<!-- a -->![][a]\n",
+        // Code on one line that holds pipes or directives.
+        "# T\n\n|{{< highlight c >}}a||`b{{< /highlight >}}|b|\n|---|---|\n|c|2|\n|*d {{< highlight c >}}a|b{{< /highlight >}} e*|1|\n",
+        "# T\n\n|a|b|\n|---|---|\n|c|3|\n|d|2 {{< highlight c >}}\n|x|1|\n{{< /highlight >}}|1|\n",
+        "# T\n\nx {{< highlight c >}}`<!-- rumdl-disable MD018 -->`{{< /highlight >}}  y\n\n##After\n",
+        "# T\n\nx {{< highlight c >}}<!-- rumdl-disable -->{{< /highlight >}} `<!-- rumdl-disable -->`\n\n##After\n",
+    ];
+
+    #[test]
+    fn code_that_touches_markdown_changes_no_report() {
+        let options: crate::config::Config = toml::from_str(
+            "[MD001]\nexdoc-headings = true\n[MD009]\nhard-break-style = \"backslash\"\n[MD099]\nnumeric = true\n\
+             [MD013]\nreflow = true\nreflow-mode = \"normalize\"\nline-length = 40\n\
+             [MD060]\nenabled = true\nstyle = \"aligned\"\n[MD096]\ncolumn = \"b\"\n",
+        )
+        .unwrap();
+        let mut rules = crate::rules::all_rules(&crate::config::Config::default());
+        rules.extend(crate::rules::all_rules(&options));
+        // A container can move with its indentation, so only the text counts.
+        let code = |text: &str| -> Vec<String> {
+            let start = text.find("{{< highlight c >}}").expect("an opening tag") + 19;
+            let end = start + text[start..].find("{{< /highlight >}}").expect("a closing tag");
+            text[start..end]
+                .split('\n')
+                .map(|line| line.trim_matches([' ', '>']).to_string())
+                .collect()
+        };
+        let mut wrong = Vec::new();
+        for source in TIGHT {
+            for flavor in FLAVORS {
+                let ctx = LintContext::new(source, flavor, None);
+                let plain = ctx.parser_input();
+                assert_ne!(plain, source, "{flavor:?} reads no code");
+                let plain_ctx = LintContext::new(plain, flavor, None);
+                for rule in &rules {
+                    let reports = |ctx: &LintContext| -> Vec<(usize, usize, usize, String)> {
+                        let warnings = rule.check(ctx).unwrap();
+                        let mut places: Vec<_> = warnings
+                            .iter()
+                            .map(|w| (w.line, w.column, w.end_column, w.message.clone()))
+                            .collect();
+                        places.sort_unstable();
+                        places
+                    };
+                    let (got, want) = (reports(&ctx), reports(&plain_ctx));
+                    if got != want {
+                        wrong.push(format!(
+                            "{} {flavor:?} {source:?}\n  got  {got:?}\n  want {want:?}",
+                            rule.name()
+                        ));
+                    }
+                    for fix in rule.check(&ctx).unwrap().into_iter().filter_map(|w| w.fix) {
+                        let mut text = source.to_string();
+                        text.replace_range(fix.range, &fix.replacement);
+                        if code(&text) != code(source) {
+                            wrong.push(format!(
+                                "{} {flavor:?} has a quick fix that edits the code of {source:?}\n  {text:?}",
+                                rule.name()
+                            ));
+                        }
+                    }
+                    let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.to_string());
+                    if code(&fixed) != code(source) {
+                        wrong.push(format!(
+                            "{} {flavor:?} edits the code of {source:?}\n  {fixed:?}",
+                            rule.name()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// What the parser reads around the code is the same whatever the code is,
+    /// and each line of code is known to be code.
+    #[test]
+    fn code_changes_no_fact_about_the_document() {
+        for source in TIGHT {
+            for flavor in FLAVORS {
+                let ctx = LintContext::new(source, flavor, None);
+                let plain_ctx = LintContext::new(ctx.parser_input(), flavor, None);
+                let facts = |ctx: &LintContext| {
+                    format!(
+                        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+                        ctx.math_byte_ranges(),
+                        ctx.math_spans()
+                            .iter()
+                            .map(|m| (m.byte_offset, m.byte_end))
+                            .collect::<Vec<_>>(),
+                        ctx.lazy_continuation_lines(),
+                        ctx.parser_blocks().events,
+                        ctx.code_blocks,
+                        ctx.lines.iter().map(|line| line.in_code_block).collect::<Vec<_>>(),
+                    )
+                };
+                assert_eq!(facts(&ctx), facts(&plain_ctx), "{flavor:?} {source:?}");
+                for &(start, end) in &ctx.highlight_breaks {
+                    // The lines that hold nothing but code.
+                    let first = ctx.line_offsets.partition_point(|&offset| offset <= start);
+                    let last = ctx.line_offsets.partition_point(|&offset| offset <= end) - 1;
+                    for line in first..last {
+                        let at = ctx.line_offsets[line];
+                        assert!(ctx.lines[line].in_code_block, "{flavor:?} line {line} of {source:?}");
+                        assert!(
+                            ctx.code_blocks.iter().any(|&(start, end)| start <= at && at < end),
+                            "{flavor:?} line {line} of {source:?} is in no block"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only the paragraph the shortcode is part of loses its underline.
+    #[test]
+    fn an_underline_makes_a_heading_of_text_beside_a_shortcode() {
+        let code = "{{< highlight c >}}\nx\n{{< /highlight >}}";
+        for quote in ["", "> "] {
+            let source = format!("One\n---\n\n{code}\n---\n\nTwo\n---\n\n{code}\n\nThree\n---\n")
+                .split_inclusive('\n')
+                .flat_map(|line| [quote, line])
+                .collect::<String>();
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            let found: Vec<_> = ctx.headings().map(|heading| heading.heading.text.clone()).collect();
+            assert_eq!(found, ["One", "Two", "Three"], "{source:?}");
+        }
+    }
+
+    /// Code is as wide as its characters, so text after it is reported where it is.
+    #[test]
+    fn text_after_code_is_reported_at_its_own_column() {
+        let rules = crate::rules::all_rules(&crate::config::Config::default());
+        let mut seen = 0;
+        for flavor in FLAVORS {
+            for text in [
+                "<b>foo</b> now.",
+                "<Foo bar=\"b\">foo</Foo> now.",
+                "$a$ [b]( c ) ![](d) http://e.com",
+                "\"q\" -- and... &eacute; [^1] *a * ` b `",
+            ] {
+                let reports = |code: &str| {
+                    let source = format!("# T\n\nExample {{{{< highlight c >}}}}{code}{{{{< /highlight >}}}} {text}\n");
+                    let ctx = LintContext::new(&source, flavor, None);
+                    let mut places = Vec::new();
+                    for rule in &rules {
+                        for w in rule.check(&ctx).unwrap() {
+                            places.push(format!("{} {} {} {}", rule.name(), w.line, w.column, w.end_column));
+                        }
+                    }
+                    places.sort_unstable();
+                    places
+                };
+                let want = reports("a");
+                seen += want.len();
+                assert_eq!(reports("\u{732b}"), want, "{flavor:?} {text:?}");
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn text_with_code_on_its_line_is_reported_as_written() {
+        let source = "# My {{< highlight c >}}foo{{< /highlight >}}\n\n$x {{< highlight c >}}y{{< /highlight >}} z$\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Pandoc, None);
+        assert_eq!(
+            ctx.math_spans()[0].content,
+            "x {{< highlight c >}}y{{< /highlight >}} z"
+        );
+        let slugs = |text: &str| crate::utils::pandoc::collect_pandoc_header_slugs(text);
+        assert_ne!(slugs(source), slugs(&source.replace("foo", "xxx")));
+        assert!(slugs(source).iter().all(|slug| ctx.has_pandoc_slug(slug)));
+    }
+
+    /// The text of a shortcode on one line belongs to the heading, link or cell
+    /// around it, so a rule that rewrites one writes the code back as it was.
+    #[test]
+    fn a_body_on_one_line_is_kept_by_every_fix() {
+        let styled = toml::from_str(
+            "[MD003]\nstyle = \"setext\"\n[MD004]\nstyle = \"plus\"\n[MD026]\npunctuation = \"!\"\n\
+             [MD054]\ninline = false\n[MD060]\nenabled = true\n[MD063]\nstyle = \"title_case\"\n\
+             [MD013]\nreflow = true\nreflow-mode = \"normalize\"\nline-length = 60\n",
+        )
+        .unwrap();
+        let mut rules = crate::rules::all_rules(&crate::config::Config::default());
+        rules.extend(crate::rules::all_rules(&styled));
+        let mut changed = Vec::new();
+        for body in [
+            "fmt.Println(\"hi\")",
+            "a  b... -- c",
+            "*a* _b_",
+            "`a",
+            "$a  $",
+            "<!-- a",
+            "https://example.com/x",
+            "# a #",
+            "[a] [b](c)",
+        ] {
+            let code = format!("{{{{< highlight go >}}}}{body}{{{{< /highlight >}}}}");
+            let source = format!(
+                "# my {code} title! ##\n\nthe {code} heading\n---\n\n##see {code}\n\n> # quoted {code} title #\n\n* # item {code} title #\n\n\
+                 * one  {code}\n* two\n\nsee [the {code}](https://example.com/a)  and [the {code}][ref] and ** {code} ** for $x  {code}$ more, `see  {code} and *see {code} and [see {code} for <b {code} here.\n\n\
+                 |a|b|\n|-|-|\n|x {code}|y|\n\n![the {code}](a.png) <b>{code}</b>\n\n[^n]: note  {code}\n\n[ref]: https://example.com/b \"the {code}\"\n"
+            );
+            let count = source.matches(&code).count();
+            for flavor in FLAVORS {
+                let ctx = LintContext::new(&source, flavor, None);
+                for rule in &rules {
+                    let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
+                    let kept = fixed.matches(&code).count();
+                    if kept < count {
+                        changed.push(format!("{} {flavor:?} {body:?} {kept}/{count}\n{fixed}", rule.name()));
+                    }
+                    for warning in rule.check(&ctx).unwrap() {
+                        if warning.message.contains("xxx") {
+                            changed.push(format!("{} {flavor:?} {body:?}: {}", rule.name(), warning.message));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
+    }
+
+    /// A parser reads code as a run of the letter `x`. The documents hold no such
+    /// letter, so one in a fixed document or a message comes from there.
+    #[test]
+    fn the_stand_in_for_code_reaches_no_output() {
+        let styled = [
+            "[MD003]\nstyle = \"setext\"\n[MD054]\nfull = false\ncollapsed = false\nshortcut = false\n\
+             [MD063]\nstyle = \"title_case\"\n[MD013]\nreflow = true\nline-length = 60\n",
+            "[MD003]\nstyle = \"atx_closed\"\n[MD054]\ninline = false\ncollapsed = false\n\
+             [MD013]\nreflow = true\nreflow-mode = \"sentence-per-line\"\n",
+        ];
+        let mut rules = crate::rules::all_rules(&crate::config::Config::default());
+        for options in styled {
+            rules.extend(crate::rules::all_rules(&toml::from_str(options).unwrap()));
+        }
+        let mut leaked = Vec::new();
+        for body in [
+            "foo",
+            "a \"b\" \\c",
+            "\u{732b}",
+            "  ",
+            "  \nfoo\n",
+            "\nfoo\n\n  bar  \n",
+        ] {
+            let code = format!("{{{{< highlight c >}}}}{body}{{{{< /highlight >}}}}");
+            let percent = format!(
+                "{{{{% highlight c %}}}}{}{{{{% /highlight %}}}}",
+                body.replace('\n', " ")
+            );
+            for source in [
+                format!("# my title {code}\n\n##see {code}\n\n> # quoted  {code}\n\n- # item {code}\n"),
+                format!("[a][r] and [r][] and [r] and ![b][r]\n\n[r]: http://e.com \"the {code}\"\n"),
+                format!("[a][r] and [r][] and [r] and ![b][r]\n\n[r]: <{percent}> 'the {code}'\n"),
+                format!("[a][r]\n\n> [r]: http://e.com\n>   \"the {code}\"\n"),
+                format!("[the {code}]( <{percent}>  \"the {code}\" ) ![{code}]( a.png  'the {code}' )\n"),
+                format!("[a][the {percent}] and [the {percent}]\n\n[the {percent}]: http://e.com\n"),
+                format!("$$\na {code} b\n$$\n\nor $a {code} b$\n"),
+            ] {
+                assert!(!source.contains('x'));
+                for flavor in FLAVORS {
+                    let ctx = LintContext::new(&source, flavor, None);
+                    for rule in &rules {
+                        let fixed = rule.fix(&ctx).unwrap_or_default();
+                        let messages = rule.check(&ctx).unwrap().into_iter().map(|warning| warning.message);
+                        for text in messages.chain([fixed]) {
+                            if text.contains("xx") || text.contains(">}}x") || text.contains("Xx") {
+                                leaked.push(format!("{} {flavor:?} {source:?}\n  {text:?}", rule.name()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "{} leaks\n{}", leaked.len(), leaked.join("\n"));
+    }
+
+    /// What a link and a definition point to is given as written, with each code in
+    /// its own place when several have the same length.
+    #[test]
+    fn code_in_a_destination_or_title_is_kept() {
+        let code = |text: &str| format!("{{{{% highlight c %}}}}{text}{{{{% /highlight %}}}}");
+        let (dest, title) = (code("two"), format!("t {} {} \u{e9}", code("thr"), code("fou")));
+        for (source, reference) in [
+            (format!("[a {}](<{dest}> \"{title}\")\n", code("one")), false),
+            (format!("![a {}](<{dest}> \"{title}\")\n", code("one")), false),
+            (format!("[a {}][r]\n\n[r]: <{dest}> \"{title}\"\n", code("one")), true),
+            (
+                format!("[a {}][r]\n\n> [r]:\n> <{dest}>\n> \"{title}\"\n", code("one")),
+                true,
+            ),
+            (format!("[a][{0}]\n\n[{0}]: <{dest}> \"{title}\"\n", code("one")), true),
+        ] {
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            let (url, text) = match ctx.links.first() {
+                Some(link) => (&link.url, &link.title),
+                None => (&ctx.images[0].url, &ctx.images[0].title),
+            };
+            assert_eq!(
+                (url.as_ref(), text.as_deref()),
+                (dest.as_str(), Some(title.as_str())),
+                "{source:?}"
+            );
+            assert_eq!(ctx.reference_defs.len(), usize::from(reference), "{source:?}");
+            for def in &ctx.reference_defs {
+                assert_eq!(
+                    (def.destination.as_str(), def.title.as_deref()),
+                    (dest.as_str(), Some(title.as_str())),
+                    "{source:?}"
+                );
+            }
+            for def in ctx.body_reference_definitions() {
+                assert_eq!(
+                    (def.url, def.verbatim_range().is_some()),
+                    (dest.as_str(), true),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_footnote_with_code_keeps_its_id() {
+        let id = |code: &str| format!("{{{{< highlight c >}}}}{code}{{{{< /highlight >}}}}");
+        let (foo, bar) = (id("foo"), id("bar"));
+        let source = format!("é[^{foo}] and [^{bar}] and [^1].\n\n[^{foo}]: A.\n[^{bar}]: B.\n[^1]: C.\n");
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        let ids: Vec<&str> = ctx
+            .footnote_references()
+            .iter()
+            .map(|found| found.id.as_str())
+            .collect();
+        assert_eq!(ids, [foo.as_str(), &bar, "1"]);
+    }
+
+    #[test]
+    fn labels_with_code_of_one_length_are_told_apart() {
+        let label = |text: &str| format!("{{{{< highlight c >}}}}{text}{{{{< /highlight >}}}}");
+        let (foo, bar) = (label("foo"), label("bar"));
+        for bang in ["", "!"] {
+            let text = format!("{bang}[a][{foo}] {bang}[b][{bar}] {bang}[{bar}][] {bang}[c][none]\n\n");
+            let none = "none".to_string();
+            for (definitions, resolved, unresolved) in [
+                (
+                    format!("[{foo}]: /foo 'f'\n[{bar}]: /bar 'b'\n"),
+                    vec![(&foo, "/foo", "f"), (&bar, "/bar", "b"), (&bar, "/bar", "b")],
+                    vec![&none],
+                ),
+                (
+                    format!("[{foo}]: /foo 'f'\n"),
+                    vec![(&foo, "/foo", "f")],
+                    vec![&bar, &bar, &none],
+                ),
+                (String::new(), vec![], vec![&foo, &bar, &bar, &none]),
+            ] {
+                let source = format!("{text}{definitions}");
+                let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+                let fields = |url: &str, title: Option<&str>, id: Option<&str>| {
+                    (
+                        id.unwrap().to_string(),
+                        url.to_string(),
+                        title.unwrap_or_default().to_string(),
+                    )
+                };
+                let (found, missing): (Vec<_>, Vec<_>) = if bang.is_empty() {
+                    let read =
+                        |link: &ParsedLink| fields(&link.url, link.title.as_deref(), link.reference_id.as_deref());
+                    (
+                        ctx.links().iter().map(read).collect(),
+                        ctx.unresolved_links().iter().map(read).collect(),
+                    )
+                } else {
+                    let read =
+                        |image: &ParsedImage| fields(&image.url, image.title.as_deref(), image.reference_id.as_deref());
+                    (
+                        ctx.images().iter().map(read).collect(),
+                        ctx.unresolved_images().iter().map(read).collect(),
+                    )
+                };
+                let resolved: Vec<_> = resolved
+                    .into_iter()
+                    .map(|(id, url, title)| (id.clone(), url.to_string(), title.to_string()))
+                    .collect();
+                let unresolved: Vec<_> = unresolved
+                    .into_iter()
+                    .map(|id| (id.clone(), String::new(), String::new()))
+                    .collect();
+                assert_eq!((found, missing), (resolved, unresolved), "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn code_after_an_argument_with_braces_is_kept() {
+        for argument in ["\"a={{b}}\"", "\"{{< b\"", "\"{{< highlight c >}}\""] {
+            let title = format!("{{{{< highlight c {argument} >}}}}foo{{{{< /highlight >}}}}");
+            let source = format!("[a][r]\n\n[r]: /u '{title}'\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(ctx.links()[0].title.as_deref(), Some(title.as_str()));
+        }
+    }
+
+    #[test]
+    fn code_in_a_clipped_label_is_kept() {
+        let dest = "{{% highlight c %}}two{{% /highlight %}}";
+        let id = "{{% highlight c %}}one{{% /highlight %}}";
+        for source in [
+            format!("[[a ![b|c](<{dest}>)]]\n"),
+            format!("[[a ![b|c][{id}]]]\n\n[{id}]: <{dest}>\n"),
+        ] {
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(ctx.clipped_labels.len(), 1, "{source:?}");
+            let label = &ctx.clipped_labels[0];
+            assert_eq!(label.image_url.as_deref(), Some(dest), "{source:?}");
+            let reference = source.contains("]: ").then_some(id);
+            assert_eq!(label.reference_id.as_deref(), reference, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn math_around_code_is_read_from_the_source() {
+        let source = "$a$ {{< highlight c >}}\u{732b}{{< /highlight >}} $b$\n\n\
+                      > $$\n> {{< highlight c >}}one\n>   two{{< /highlight >}}\n> $$\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        let spans = ctx.math_spans();
+        let code = "{{< highlight c >}}\u{732b}{{< /highlight >}}".chars().count();
+        assert_eq!((spans[1].start_col, spans[1].end_col), (code + 5, code + 8));
+        assert_eq!(spans[2].content, "\n{{< highlight c >}}one\n  two{{< /highlight >}}\n");
+    }
+
+    #[test]
+    fn code_after_an_indented_body_is_a_block_of_its_own() {
+        let source = "{{< highlight c >}}\n\n    a\n    {{< /highlight >}}\n\n    b\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        let blocks: Vec<_> = ctx
+            .code_block_details
+            .iter()
+            .map(|block| &source[block.start..block.end])
+            .collect();
+        assert_eq!(blocks, ["    b\n"]);
+    }
+
+    #[test]
+    fn code_on_one_line_holds_no_links_or_images() {
+        for code in ["[a][ref]", "[ref][]", "[a][none]", "![a][ref]", "![a][none]", "[ref]"] {
+            let source =
+                format!("See {{{{< highlight md >}}}}{code}{{{{< /highlight >}}}} [b][ref] ![b][ref]\n\n[ref]: u\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(ctx.links().len(), 1, "{code}");
+            assert_eq!(ctx.images().len(), 1, "{code}");
+            assert!(ctx.unresolved_links().is_empty(), "{code}");
+            assert!(ctx.unresolved_images().is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_admonition_below_front_matter_holding_html_is_found() {
+        for value in ["<div>", "<!--", "<pre>", "```"] {
+            let source = format!("---\ndescription: |\n  {value}\n---\n\n- Item.\n\n    !!! note\n\n        Body.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_admonition).collect();
+            assert_eq!(
+                lines,
+                [false, false, false, false, false, false, false, true, true, true],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_in_front_matter_leaves_the_page_markdown() {
+        let source = "---\ndescription: |\n  <div>\n---\n\nText.\n\n<div>\nraw\n</div>\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+        let expected = [false, false, false, false, false, false, false, true, true, true];
+        assert_eq!(ctx.python_markdown_raw_html_lines(), expected);
+        assert_eq!(ctx.kramdown_raw_html_lines(), expected);
+    }
+
+    #[test]
+    fn a_tag_in_a_colon_fence_opens_no_html() {
+        for body in ["<div>", "```\n<div>\n```"] {
+            let source = format!("::: m\n{body}\n:::\n\nText.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::AzureDevOps, None);
+            assert!(!ctx.python_markdown_raw_html_lines().contains(&true), "{source:?}");
+            assert!(!ctx.kramdown_raw_html_lines().contains(&true), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_pymdown_block_below_front_matter_is_found() {
+        for value in ["<div>", "/// details", "```"] {
+            let source = format!(
+                "---\ndescription: |\n  {value}\n---\n\n- Item.\n\n    /// details\n    Body.\n    ///\n\nEnd.\n"
+            );
+            let ctx = LintContext::new(&source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(
+                lines,
+                [
+                    false, false, false, false, false, false, false, true, true, true, false, false
+                ],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_text_that_looks_like_a_pymdown_block_is_left_alone() {
+        // Per line of the source: whether it is protected like a block.
+        for (source, expected) in [
+            // The list cannot interrupt the paragraph, so this is a code sample.
+            (
+                "Text\n- item\n\n    /// details\n    # Header\n\n    ///\n    # More\n\nEnd\n",
+                [false, false, false, true, true, true, true, true, false, false].as_slice(),
+            ),
+            (
+                "<div>\n\n/// details\n\n#Bad\n\n///\n\n</div>\n\nEnd\n",
+                &[false, false, true, true, true, true, true, true, true, false, false],
+            ),
+            // Not a marker anywhere, but literal here all the same.
+            (
+                "<div>\n\n/// Doc. Two\n#Bad\n</div>\n",
+                &[false, false, true, true, true],
+            ),
+            // Code and raw HTML without a marker are not looked at.
+            (
+                "Text\n- item\n\n    # Header\n\nEnd\n\n/// a\n///\n",
+                &[false, false, false, false, false, false, false, true, true],
+            ),
+            // A marker line in a paragraph is prose.
+            ("Text\n- item\n    /// details\n    prose\n", &[false; 4]),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(lines, expected, "{source}");
+        }
+        // A fence of SuperFences goes on below the CommonMark one, or ends with it.
+        for (source, expected) in [
+            (
+                "~~~markdown\n~~~~\n/// details\nOne. Two.\n///\n~~~~\n~~~\n\nEnd\n",
+                &[false, false, true, true, true, false, false, false, false][..],
+            ),
+            ("~~~markdown\n/// details\nOne. Two.\n///\n~~~\n\nEnd\n", &[false; 7]),
+            // The prose between two of them is not a sample.
+            (
+                "~~~markdown\n/// details\n~~~\n\nProse\n\n~~~markdown\n/// details\n~~~\n",
+                &[false; 9],
+            ),
+            (
+                "!!! note\n\n    ~~~markdown\n    /// details\n    One. Two.\n    ///\n    ~~~\n\nEnd\n",
+                &[false; 9],
+            ),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(lines, expected, "{source}");
+        }
+        // Neither of the two is a block.
+        for source in [
+            "Text\n- item\n\n    /// details\n    ///\n",
+            "<div>\n/// details\n///\n</div>\n",
+        ] {
+            let blocks = crate::utils::pymdown_blocks::detect_blocks(source);
+            assert!(blocks.ranges.is_empty(), "{source}");
+            assert_eq!(blocks.literal_ranges.len(), 1, "{source}");
+        }
+    }
 }

@@ -20,8 +20,11 @@ pub(super) fn spanned_lines(lines: &[LineInfo], start: usize, end: usize) -> std
 
 /// Pre-compute basic line information (without headings/blockquotes)
 /// Also returns emphasis spans from the shared analysis or a separate dialect reading.
+/// `parser_input` is what the parser reads: the content with code it cannot see masked.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_basic_line_info(
     content: &str,
+    parser_input: &str,
     content_lines: &[&str],
     line_offsets: &[usize],
     code_blocks: &[(usize, usize)],
@@ -70,10 +73,10 @@ pub(super) fn compute_basic_line_info(
         // Only build the masked copy when there is actually an extension block
         // to mask; otherwise the mask would clone the whole document for nothing.
         Some(map) if map.iter().any(|&in_ext| in_ext) => {
-            pulldown_content = mask_kramdown_extension_lines(content, line_offsets, map);
+            pulldown_content = mask_kramdown_extension_lines(parser_input, line_offsets, map);
             pulldown_content.as_str()
         }
-        _ => content,
+        _ => parser_input,
     };
 
     // Consume shared list/emphasis facts when the input has the same reading.
@@ -83,7 +86,7 @@ pub(super) fn compute_basic_line_info(
         front_matter_end,
         code_blocks_for_map,
         flavor,
-        std::ptr::eq(pulldown_input.as_ptr(), content.as_ptr()),
+        std::ptr::eq(pulldown_input.as_ptr(), parser_input.as_ptr()),
     );
 
     for (i, line) in content_lines.iter().enumerate() {
@@ -190,6 +193,7 @@ pub(super) fn compute_basic_line_info(
             in_kramdown_extension_block: false,
             is_kramdown_block_ial: false,
             in_jsx_block: false,
+            jsx_element: None,
             is_mdx_flow: false,
             in_footnote_definition: false,
             in_myst_directive: false,
@@ -601,6 +605,19 @@ pub(super) fn list_item_info(line: &str, prefix_len: usize, ordered: bool) -> Op
     })
 }
 
+// Most prose bytes need no action. Filter them with one indexed load
+// before dispatching to the marker-specific branches in source_layout.
+const SOURCE_MARKERS: [bool; 256] = {
+    let markers = b"#*_-+>|[`<!$=:@w\n";
+    let mut found = [false; 256];
+    let mut i = 0;
+    while i < markers.len() {
+        found[markers[i] as usize] = true;
+        i += 1;
+    }
+    found
+};
+
 /// Source locations and ASCII marker counts from one reading of the bytes.
 /// Line slices follow `str::lines`, while offsets also include the empty line
 /// after a final newline, as position conversions require.
@@ -624,6 +641,9 @@ pub(super) fn source_layout(content: &str) -> SourceLayout<'_> {
     // All counted markers are ASCII, so UTF-8 continuation bytes cannot match.
     // A newline is also a character boundary for the borrowed line slices.
     for (index, &byte) in bytes.iter().enumerate() {
+        if !SOURCE_MARKERS[byte as usize] {
+            continue;
+        }
         match byte {
             b'#' => {
                 layout.frequency.hash_count += 1;

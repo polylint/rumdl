@@ -66,9 +66,29 @@ impl MD020NoMissingSpaceClosedAtx {
     }
 
     fn is_closed_atx_heading_without_space(&self, line: &str) -> bool {
-        CLOSED_ATX_NO_SPACE_PATTERN.is_match(line)
-            || CLOSED_ATX_NO_SPACE_START_PATTERN.is_match(line)
-            || CLOSED_ATX_NO_SPACE_END_PATTERN.is_match(line)
+        // A run of `#` touching the text is part of the text to CommonMark, and
+        // a space before it would hide it, so it has to look like a closing
+        // sequence. A run standing alone already is one.
+        if let Some(captures) = CLOSED_ATX_NO_SPACE_PATTERN
+            .captures(line)
+            .or_else(|| CLOSED_ATX_NO_SPACE_END_PATTERN.captures(line))
+        {
+            return Self::closes_heading(&captures[2], &line[..captures.get(4).unwrap().end()], &captures[5]);
+        }
+        CLOSED_ATX_NO_SPACE_START_PATTERN.is_match(line)
+    }
+
+    /// Whether the `#` run touching the end of `text` was meant to close the
+    /// heading: it repeats the opening run, and it is not the sharp of a
+    /// one-letter name such as `C#` or `F#`, which a level 1 heading can end with.
+    fn closes_heading(opening: &str, text: &str, closing: &str) -> bool {
+        if opening.len() != closing.len() {
+            return false;
+        }
+        let mut last = text.chars().rev();
+        let one_letter_word =
+            last.next().is_some_and(|c| c.is_ascii_uppercase()) && last.next().is_none_or(|c| !c.is_alphanumeric());
+        !(closing.len() == 1 && one_letter_word)
     }
 
     fn fix_closed_atx_heading(&self, line: &str) -> String {
@@ -135,6 +155,11 @@ impl Rule for MD020NoMissingSpaceClosedAtx {
 
         for (line_num, line_info) in source {
             let full_line = line_info.content(ctx.content);
+            // A closing hash run can only be followed by whitespace or a
+            // custom ID. Ordinary open headings need none of the matchers.
+            if !full_line.trim_end().ends_with(['#', '}']) {
+                continue;
+            }
             // Inside a blockquote the heading candidate is the quoted content,
             // and the quote prefix stays in the reported columns and the fix.
             let (prefix_len, marker_offset) = if line_info.blockquote.is_some() {
@@ -297,6 +322,26 @@ impl Rule for MD020NoMissingSpaceClosedAtx {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    #[test]
+    fn closing_markers_can_precede_whitespace_and_a_custom_id() {
+        let rule = MD020NoMissingSpaceClosedAtx;
+        for (content, expected) in [
+            ("# Heading", "# Heading"),
+            ("# Heading {#id}", "# Heading {#id}"),
+            ("# Heading#  ", "# Heading #  "),
+            ("#Heading # {#id}", "# Heading # {#id}"),
+            ("##Heading## {#id}\u{2003}", "## Heading ## {#id}\u{2003}"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(
+                rule.check(&ctx).unwrap().len(),
+                usize::from(content != expected),
+                "{content:?}"
+            );
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn test_basic_functionality() {
