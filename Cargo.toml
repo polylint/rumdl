@@ -2,7 +2,7 @@
 name = "polylint-rumdl"
 version = "0.5.0"
 edition = "2024"
-rust-version = "1.98.0"
+rust-version = "1.100.0"
 description = "Polylint's internal fork of rumdl. Use the rumdl crate instead."
 authors = ["Ruben J. Jongejan <ruben.jongejan@gmail.com>"]
 license = "MIT"
@@ -73,12 +73,12 @@ strip = false
 aho-corasick = "1.1"
 clap = { version = "4.6", features = ["derive"] }
 colored = { version = "3.1.1", optional = true }
-fancy-regex = "0.21.0"
+fancy-regex = "0.22.0"
 ignore = "0.4.35"
 rayon = { version = "1.12.0", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-serde-saphyr = "3.1.0"
+serde-saphyr = "3.2.0"
 toml = "1.2"
 thiserror = "2.0.23"
 globset = "0.4.22"
@@ -91,11 +91,11 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 unicase = "2.10"
 # Identifier classification for the bundled markdown-rs parser.
 unicode-id = { version = "0.3", features = ["no_std"] }
-# MDX JavaScript boundaries. Oxc 0.163 needs Rust 1.98, which sets our minimum;
+# MDX JavaScript boundaries. Oxc 0.165 needs Rust 1.100, which sets our minimum;
 # regular-expression validation is unnecessary for boundaries.
-oxc_parser = { version = "0.164.0", default-features = false }
-oxc_allocator = "0.164.0"
-oxc_span = "0.164.0"
+oxc_parser = { version = "0.165.1", default-features = false }
+oxc_allocator = "0.165.1"
+oxc_span = "0.165.1"
 regex = "1.13"
 toml_edit = "0.25"
 dyn-clone = "1"
@@ -184,12 +184,12 @@ pretty_assertions = "1.4"
 quick-xml = "0.43"
 unicode-segmentation = "1.14"
 serial_test = "4.0"
-jsonschema = "0.67"
+jsonschema = "0.68"
 ureq = "3.6"
 url = "2.5.9"
 # The reflow semantics oracle's third renderer, a port of cmark-gfm, which
 # GitHub renders with. `default-features` would add its CLI and syntect.
-comrak = { version = "1.4.0", default-features = false }
+comrak = { version = "1.5.0", default-features = false }
 
 # The CLI's global allocators. Optional and enabled by `native`, so a library
 # consumer built with `default-features = false` does not link an allocator it

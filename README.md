@@ -1421,7 +1421,7 @@ If a release breaks something documented as stable, that is a bug.
 
 ### Prerequisites
 
-- Rust 1.98 or higher
+- Rust 1.100 or higher
 - Make (for development commands)
 
 ### Building

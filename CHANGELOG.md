@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **polylint-rumdl**: upgrade dependencies, including Oxc 0.163, serde-saphyr 3.1 and jsonschema 0.67
+- **polylint-rumdl**: upgrade dependencies, including Oxc 0.165, serde-saphyr 3.2 and jsonschema 0.68, and raise the
+  minimum supported Rust version to 1.100, which Oxc 0.165 needs
 
 ## [0.5.0](https://github.com/rvben/rumdl/compare/v0.4.5...v0.5.0) - 2026-12-31
 

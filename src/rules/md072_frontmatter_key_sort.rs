@@ -117,45 +117,45 @@ impl MD072FrontmatterKeySort {
             // Count a collection as a single key or value at its opening
             // event. Comments and other metadata never consume a position.
             let collection = match &event {
-                Event::DocumentStart(..) => {
+                Event::DocumentStart { .. } => {
                     if seen_document {
                         return None;
                     }
                     seen_document = true;
                     continue;
                 }
-                Event::DocumentEnd => {
+                Event::DocumentEnd { .. } => {
                     if span.start.byte_offset() != span.end.byte_offset() {
                         end = span.start.line().checked_sub(1)?;
                     }
                     continue;
                 }
-                Event::Comment(_, placement) => {
+                Event::Comment { placement, .. } => {
                     if *placement != Placement::Right {
                         no_fix = Some("contains comments");
                     }
                     continue;
                 }
-                Event::MappingEnd | Event::SequenceEnd => {
+                Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
                     depth = depth.checked_sub(1)?;
                     continue;
                 }
-                Event::MappingStart(..) | Event::SequenceStart(..) => true,
-                Event::Alias(_) | Event::UnresolvedAlias(_) => {
+                Event::MappingStart { .. } | Event::SequenceStart { .. } => true,
+                Event::Alias { .. } | Event::UnresolvedAlias { .. } => {
                     // An alias in a nested value can depend on an earlier root key.
                     no_fix = Some("contains aliases");
                     false
                 }
-                Event::Scalar(name, _, id, _) => {
-                    if *id != 0 {
-                        scalar_anchors.insert(*id, name.clone());
+                Event::Scalar { value, anchor_id, .. } => {
+                    if *anchor_id != 0 {
+                        scalar_anchors.insert(*anchor_id, value.clone());
                     }
                     false
                 }
                 _ => continue,
             };
             if depth == 0 {
-                let Event::MappingStart(style, ..) = event else {
+                let Event::MappingStart { style, .. } = event else {
                     return None;
                 };
                 if style == StructureStyle::Flow {
@@ -163,17 +163,17 @@ impl MD072FrontmatterKeySort {
                 }
             } else if depth == 1 {
                 if expecting_key {
-                    if let Event::Scalar(name, ..) = event {
+                    if let Event::Scalar { value, .. } = event {
                         let (key, simple) = Self::yaml_key_span(&source, lines, span)?;
                         if !simple {
                             no_fix = Some("complex key syntax");
                         }
-                        assignments.push((key, name.into_owned()));
+                        assignments.push((key, value.into_owned()));
                     } else {
                         // A collection or an alias in key position must stay
                         // in place. Other scalar keys can still be checked.
-                        if let Event::Alias(id) = event {
-                            alias_keys.insert(id);
+                        if let Event::Alias { anchor_id, .. } = event {
+                            alias_keys.insert(anchor_id);
                         }
                         no_fix = Some("complex key syntax");
                     }
